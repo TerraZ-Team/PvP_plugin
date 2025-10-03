@@ -1,0 +1,2359 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using TShockAPI;
+using Terraria;
+using TerrariaApi.Server;
+using TShockAPI.DB;
+using Microsoft.Xna.Framework;
+
+namespace PvPMegaUtility
+{
+    [ApiVersion(2, 1)]
+    public class PvPMegaPlugin : TerrariaPlugin
+    {
+        public override string Name => "PvP Mega Utility";
+        public override string Author => "PvP Team";
+        public override string Description => "Полная утилита для управления PvP: модификация предметов, статистика, топ игроков";
+        public override Version Version => new Version(1, 0, 0);
+
+        private const string ConfigPath = "pvp_config.json";
+        private const string StatsPath = "pvp_stats.json";
+        private const string ItemModsPath = "pvp_item_mods.json";
+
+        private PvPConfig _config;
+        private Dictionary<string, PlayerStats> _playerStats;
+        private Dictionary<int, ItemModification> _itemModifications;
+        private DateTime _lastSave;
+        private bool _autoSaveEnabled = true;
+
+        public PvPMegaPlugin(Main game) : base(game)
+        {
+            _config = new PvPConfig();
+            _playerStats = new Dictionary<string, PlayerStats>();
+            _itemModifications = new Dictionary<int, ItemModification>();
+            _lastSave = DateTime.Now;
+        }
+
+        public override void Initialize()
+        {
+            LoadConfiguration();
+            LoadPlayerStats();
+            LoadItemModifications();
+
+            ServerApi.Hooks.GameInitialize.Register(this, OnGameInitialize);
+            ServerApi.Hooks.NetGreetPlayer.Register(this, OnPlayerJoin);
+            ServerApi.Hooks.ServerLeave.Register(this, OnPlayerLeave);
+            ServerApi.Hooks.NpcStrike.Register(this, OnNpcStrike);
+            GetDataHandlers.PlayerDamage += OnPlayerDamage;
+            GetDataHandlers.KillMe += OnPlayerDeath;
+
+            TShockLog.ConsoleInfo("[PvP Mega Utility] Плагин успешно загружен!");
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                SaveAllData();
+                
+                ServerApi.Hooks.GameInitialize.Deregister(this, OnGameInitialize);
+                ServerApi.Hooks.NetGreetPlayer.Deregister(this, OnPlayerJoin);
+                ServerApi.Hooks.ServerLeave.Deregister(this, OnPlayerLeave);
+                ServerApi.Hooks.NpcStrike.Deregister(this, OnNpcStrike);
+                GetDataHandlers.PlayerDamage -= OnPlayerDamage;
+                GetDataHandlers.KillMe -= OnPlayerDeath;
+            }
+            base.Dispose(disposing);
+        }
+
+        #region Команды
+
+        private void OnGameInitialize(EventArgs args)
+        {
+            Commands.ChatCommands.Add(new Command("pvp.grade", GradeCommand, "grade")
+            {
+                HelpText = "Изменяет характеристики предмета. Использование: /grade <параметр> <значение>"
+            });
+
+            Commands.ChatCommands.Add(new Command("pvp.mystat", MyStatCommand, "mystat")
+            {
+                HelpText = "Показывает вашу PvP статистику"
+            });
+
+            Commands.ChatCommands.Add(new Command("pvp.top", PvPTopCommand, "pvptop")
+            {
+                HelpText = "Показывает топ-10 игроков по PvP"
+            });
+
+            Commands.ChatCommands.Add(new Command("pvp.admin", AdminCommand, "pvpadmin")
+            {
+                HelpText = "Административные команды PvP системы"
+            });
+
+            Commands.ChatCommands.Add(new Command("pvp.reset", ResetStatsCommand, "resetstats")
+            {
+                HelpText = "Сбросить статистику игрока. /resetstats <имя игрока>"
+            });
+
+            Commands.ChatCommands.Add(new Command("pvp.iteminfo", ItemInfoCommand, "iteminfo")
+            {
+                HelpText = "Показывает информацию о предмете в руке"
+            });
+
+            TShockLog.ConsoleInfo("[PvP Mega Utility] Команды зарегистрированы успешно!");
+        }
+
+        private void GradeCommand(CommandArgs args)
+        {
+            if (args.Parameters.Count < 2)
+            {
+                args.Player.SendErrorMessage("Использование: /grade <параметр> <значение>");
+                args.Player.SendInfoMessage("Параметры: damage, name, defense, price, scale, speed, knockback, crit, usetime");
+                return;
+            }
+
+            var player = args.Player;
+            var heldItem = player.TPlayer.inventory[player.TPlayer.selectedItem];
+
+            if (heldItem == null || heldItem.type == 0)
+            {
+                player.SendErrorMessage("У вас нет предмета в руках!");
+                return;
+            }
+
+            string parameter = args.Parameters[0].ToLower();
+            string valueStr = args.Parameters[1];
+
+            if (!_itemModifications.ContainsKey(heldItem.netID))
+            {
+                _itemModifications[heldItem.netID] = new ItemModification
+                {
+                    ItemID = heldItem.netID,
+                    OriginalName = heldItem.Name
+                };
+            }
+
+            var mod = _itemModifications[heldItem.netID];
+
+            try
+            {
+                switch (parameter)
+                {
+                    case "damage":
+                    case "урон":
+                        int damage = int.Parse(valueStr);
+                        mod.Damage = damage;
+                        heldItem.damage = damage;
+                        player.SendSuccessMessage($"Урон предмета '{heldItem.Name}' изменён на {damage}");
+                        break;
+
+                    case "name":
+                    case "название":
+                    case "имя":
+                        mod.CustomName = string.Join(" ", args.Parameters.Skip(1));
+                        heldItem.SetNameOverride(mod.CustomName);
+                        player.SendSuccessMessage($"Название предмета изменено на '{mod.CustomName}'");
+                        break;
+
+                    case "defense":
+                    case "защита":
+                        int defense = int.Parse(valueStr);
+                        mod.Defense = defense;
+                        heldItem.defense = defense;
+                        player.SendSuccessMessage($"Защита предмета '{heldItem.Name}' изменена на {defense}");
+                        break;
+
+                    case "price":
+                    case "цена":
+                    case "стоимость":
+                        int price = int.Parse(valueStr);
+                        mod.Value = price;
+                        heldItem.value = price;
+                        player.SendSuccessMessage($"Цена предмета '{heldItem.Name}' изменена на {price}");
+                        break;
+
+                    case "scale":
+                    case "размер":
+                        float scale = float.Parse(valueStr);
+                        mod.Scale = scale;
+                        heldItem.scale = scale;
+                        player.SendSuccessMessage($"Размер предмета '{heldItem.Name}' изменён на {scale}");
+                        break;
+
+                    case "speed":
+                    case "скорость":
+                        float speed = float.Parse(valueStr);
+                        mod.UseAnimation = (int)speed;
+                        heldItem.useAnimation = (int)speed;
+                        heldItem.useTime = (int)speed;
+                        player.SendSuccessMessage($"Скорость использования предмета '{heldItem.Name}' изменена на {speed}");
+                        break;
+
+                    case "knockback":
+                    case "отбрасывание":
+                        float knockback = float.Parse(valueStr);
+                        mod.Knockback = knockback;
+                        heldItem.knockBack = knockback;
+                        player.SendSuccessMessage($"Отбрасывание предмета '{heldItem.Name}' изменено на {knockback}");
+                        break;
+
+                    case "crit":
+                    case "крит":
+                        int crit = int.Parse(valueStr);
+                        mod.Crit = crit;
+                        heldItem.crit = crit;
+                        player.SendSuccessMessage($"Шанс крита предмета '{heldItem.Name}' изменён на {crit}%");
+                        break;
+
+                    case "usetime":
+                    case "времяиспользования":
+                        int usetime = int.Parse(valueStr);
+                        mod.UseTime = usetime;
+                        heldItem.useTime = usetime;
+                        player.SendSuccessMessage($"Время использования предмета '{heldItem.Name}' изменено на {usetime}");
+                        break;
+
+                    default:
+                        player.SendErrorMessage($"Неизвестный параметр: {parameter}");
+                        player.SendInfoMessage("Доступные параметры: damage, name, defense, price, scale, speed, knockback, crit, usetime");
+                        return;
+                }
+
+                SaveItemModifications();
+                player.SendSuccessMessage("Изменения сохранены!");
+                NetMessage.SendData(5, -1, -1, null, player.Index, player.TPlayer.selectedItem);
+            }
+            catch (FormatException)
+            {
+                player.SendErrorMessage("Неверный формат значения!");
+            }
+            catch (Exception ex)
+            {
+                player.SendErrorMessage($"Ошибка: {ex.Message}");
+            }
+        }
+
+        private void MyStatCommand(CommandArgs args)
+        {
+            var player = args.Player;
+            string playerName = player.Name;
+
+            if (!_playerStats.ContainsKey(playerName))
+            {
+                _playerStats[playerName] = new PlayerStats { PlayerName = playerName };
+            }
+
+            var stats = _playerStats[playerName];
+            
+            player.SendInfoMessage("═══════════════════════════════════");
+            player.SendInfoMessage($"★ Статистика игрока: {playerName} ★");
+            player.SendInfoMessage("═══════════════════════════════════");
+            player.SendSuccessMessage($"⚔ Убийств игроков: {stats.PlayerKills}");
+            player.SendSuccessMessage($"☠ Смертей: {stats.Deaths}");
+            player.SendSuccessMessage($"📊 K/D Соотношение: {stats.KDRatio:F2}");
+            player.SendSuccessMessage($"🎯 Точность: {stats.Accuracy:F1}%");
+            player.SendSuccessMessage($"💥 Нанесённого урона: {stats.DamageDealt:N0}");
+            player.SendSuccessMessage($"🛡 Получено урона: {stats.DamageTaken:N0}");
+            player.SendSuccessMessage($"👹 Убито монстров: {stats.MobKills}");
+            player.SendSuccessMessage($"🏆 Серия убийств: {stats.KillStreak} (макс: {stats.MaxKillStreak})");
+            player.SendSuccessMessage($"⭐ Рейтинг: {stats.Rating}");
+            player.SendSuccessMessage($"⏱ Время в игре: {FormatTimeSpan(stats.PlayTime)}");
+            player.SendInfoMessage("═══════════════════════════════════");
+        }
+
+        private void PvPTopCommand(CommandArgs args)
+        {
+            var player = args.Player;
+
+            if (_playerStats.Count == 0)
+            {
+                player.SendErrorMessage("Статистика пуста!");
+                return;
+            }
+
+            var topPlayers = _playerStats.Values
+                .OrderByDescending(s => s.Rating)
+                .ThenByDescending(s => s.KDRatio)
+                .Take(10)
+                .ToList();
+
+            player.SendInfoMessage("═══════════════════════════════════════════");
+            player.SendInfoMessage("★★★ ТОП-10 ИГРОКОВ ПО PVP ★★★");
+            player.SendInfoMessage("═══════════════════════════════════════════");
+
+            for (int i = 0; i < topPlayers.Count; i++)
+            {
+                var stats = topPlayers[i];
+                string medal = i == 0 ? "🥇" : i == 1 ? "🥈" : i == 2 ? "🥉" : $"{i + 1}.";
+                
+                player.SendInfoMessage($"{medal} {stats.PlayerName}");
+                player.SendSuccessMessage($"   Рейтинг: {stats.Rating} | K/D: {stats.KDRatio:F2} | Убийств: {stats.PlayerKills}");
+            }
+
+            player.SendInfoMessage("═══════════════════════════════════════════");
+        }
+
+        private void AdminCommand(CommandArgs args)
+        {
+            if (!args.Player.HasPermission("pvp.admin"))
+            {
+                args.Player.SendErrorMessage("У вас нет прав для использования этой команды!");
+                return;
+            }
+
+            if (args.Parameters.Count == 0)
+            {
+                args.Player.SendInfoMessage("Админ команды PvP:");
+                args.Player.SendInfoMessage("/pvpadmin reload - Перезагрузить конфигурацию");
+                args.Player.SendInfoMessage("/pvpadmin save - Сохранить все данные");
+                args.Player.SendInfoMessage("/pvpadmin clearitems - Очистить модификации предметов");
+                args.Player.SendInfoMessage("/pvpadmin backup - Создать резервную копию");
+                return;
+            }
+
+            string subCommand = args.Parameters[0].ToLower();
+
+            switch (subCommand)
+            {
+                case "reload":
+                    LoadConfiguration();
+                    LoadPlayerStats();
+                    LoadItemModifications();
+                    args.Player.SendSuccessMessage("Конфигурация перезагружена!");
+                    break;
+
+                case "save":
+                    SaveAllData();
+                    args.Player.SendSuccessMessage("Все данные сохранены!");
+                    break;
+
+                case "clearitems":
+                    _itemModifications.Clear();
+                    SaveItemModifications();
+                    args.Player.SendSuccessMessage("Все модификации предметов очищены!");
+                    break;
+
+                case "backup":
+                    CreateBackup();
+                    args.Player.SendSuccessMessage("Резервная копия создана!");
+                    break;
+
+                default:
+                    args.Player.SendErrorMessage($"Неизвестная подкоманда: {subCommand}");
+                    break;
+            }
+        }
+
+        private void ResetStatsCommand(CommandArgs args)
+        {
+            if (!args.Player.HasPermission("pvp.reset"))
+            {
+                args.Player.SendErrorMessage("У вас нет прав для сброса статистики!");
+                return;
+            }
+
+            if (args.Parameters.Count == 0)
+            {
+                args.Player.SendErrorMessage("Использование: /resetstats <имя игрока>");
+                return;
+            }
+
+            string targetName = string.Join(" ", args.Parameters);
+
+            if (_playerStats.ContainsKey(targetName))
+            {
+                _playerStats[targetName] = new PlayerStats { PlayerName = targetName };
+                SavePlayerStats();
+                args.Player.SendSuccessMessage($"Статистика игрока {targetName} сброшена!");
+            }
+            else
+            {
+                args.Player.SendErrorMessage($"Игрок {targetName} не найден в базе статистики!");
+            }
+        }
+
+        private void ItemInfoCommand(CommandArgs args)
+        {
+            var player = args.Player;
+            var heldItem = player.TPlayer.inventory[player.TPlayer.selectedItem];
+
+            if (heldItem == null || heldItem.type == 0)
+            {
+                player.SendErrorMessage("У вас нет предмета в руках!");
+                return;
+            }
+
+            player.SendInfoMessage("═══════════════════════════════════");
+            player.SendInfoMessage($"Информация о предмете:");
+            player.SendSuccessMessage($"Название: {heldItem.Name}");
+            player.SendSuccessMessage($"ID: {heldItem.netID}");
+            player.SendSuccessMessage($"Урон: {heldItem.damage}");
+            player.SendSuccessMessage($"Защита: {heldItem.defense}");
+            player.SendSuccessMessage($"Крит: {heldItem.crit}%");
+            player.SendSuccessMessage($"Отбрасывание: {heldItem.knockBack}");
+            player.SendSuccessMessage($"Цена: {heldItem.value / 5} медяков");
+            player.SendSuccessMessage($"Редкость: {GetRarityName(heldItem.rare)}");
+            player.SendSuccessMessage($"Размер: {heldItem.scale}");
+            player.SendSuccessMessage($"Время использования: {heldItem.useTime}");
+            
+            if (_itemModifications.ContainsKey(heldItem.netID))
+            {
+                player.SendInfoMessage("★ Этот предмет модифицирован!");
+            }
+            
+            player.SendInfoMessage("═══════════════════════════════════");
+        }
+
+        #endregion
+
+        #region Обработчики событий
+
+        private void OnPlayerJoin(GreetPlayerEventArgs args)
+        {
+            var player = TShock.Players[args.Who];
+            if (player == null) return;
+
+            string playerName = player.Name;
+
+            if (!_playerStats.ContainsKey(playerName))
+            {
+                _playerStats[playerName] = new PlayerStats
+                {
+                    PlayerName = playerName,
+                    FirstJoin = DateTime.Now
+                };
+                SavePlayerStats();
+            }
+
+            _playerStats[playerName].LastJoin = DateTime.Now;
+        }
+
+        private void OnPlayerLeave(LeaveEventArgs args)
+        {
+            var player = TShock.Players[args.Who];
+            if (player == null) return;
+
+            if (_playerStats.ContainsKey(player.Name))
+            {
+                var stats = _playerStats[player.Name];
+                stats.PlayTime += DateTime.Now - stats.LastJoin;
+                SavePlayerStats();
+            }
+        }
+
+        private void OnPlayerDamage(object sender, GetDataHandlers.PlayerDamageEventArgs args)
+        {
+            var player = TShock.Players[args.ID];
+            if (player == null) return;
+
+            if (_playerStats.ContainsKey(player.Name))
+            {
+                _playerStats[player.Name].DamageTaken += args.Damage;
+            }
+
+            if (args.PlayerDeathReason._sourcePlayerIndex >= 0 && args.PlayerDeathReason._sourcePlayerIndex < 255)
+            {
+                var attacker = TShock.Players[args.PlayerDeathReason._sourcePlayerIndex];
+                if (attacker != null && _playerStats.ContainsKey(attacker.Name))
+                {
+                    _playerStats[attacker.Name].DamageDealt += args.Damage;
+                }
+            }
+        }
+
+        private void OnPlayerDeath(object sender, GetDataHandlers.KillMeEventArgs args)
+        {
+            var player = TShock.Players[args.PlayerId];
+            if (player == null) return;
+
+            if (_playerStats.ContainsKey(player.Name))
+            {
+                _playerStats[player.Name].Deaths++;
+                _playerStats[player.Name].KillStreak = 0;
+                RecalculateRating(player.Name);
+            }
+
+            if (args.PlayerDeathReason._sourcePlayerIndex >= 0 && args.PlayerDeathReason._sourcePlayerIndex < 255)
+            {
+                var killer = TShock.Players[args.PlayerDeathReason._sourcePlayerIndex];
+                if (killer != null && killer.Name != player.Name)
+                {
+                    if (_playerStats.ContainsKey(killer.Name))
+                    {
+                        var killerStats = _playerStats[killer.Name];
+                        killerStats.PlayerKills++;
+                        killerStats.KillStreak++;
+                        
+                        if (killerStats.KillStreak > killerStats.MaxKillStreak)
+                        {
+                            killerStats.MaxKillStreak = killerStats.KillStreak;
+                        }
+
+                        RecalculateRating(killer.Name);
+                        
+                        string streakMsg = killerStats.KillStreak >= 5 ? $" (Серия: {killerStats.KillStreak}!)" : "";
+                        TShock.Utils.Broadcast($"☠ {killer.Name} убил {player.Name}!{streakMsg}", Color.Red);
+                        
+                        if (killerStats.KillStreak == 5)
+                        {
+                            TShock.Utils.Broadcast($"🔥 {killer.Name} на убийственной серии!", Color.OrangeRed);
+                        }
+                        else if (killerStats.KillStreak == 10)
+                        {
+                            TShock.Utils.Broadcast($"💀 {killer.Name} неостановим! Серия убийств: 10!", Color.DarkRed);
+                        }
+                    }
+                }
+            }
+
+            if (DateTime.Now - _lastSave > TimeSpan.FromMinutes(5) && _autoSaveEnabled)
+            {
+                SavePlayerStats();
+                _lastSave = DateTime.Now;
+            }
+        }
+
+        private void OnNpcStrike(NpcStrikeEventArgs args)
+        {
+            if (args.Player == null || args.Npc == null) return;
+
+            var player = TShock.Players[args.Player.whoAmI];
+            if (player == null) return;
+
+            if (args.Npc.life <= 0 && _playerStats.ContainsKey(player.Name))
+            {
+                _playerStats[player.Name].MobKills++;
+            }
+        }
+
+        #endregion
+
+        #region Вспомогательные методы
+
+        private void RecalculateRating(string playerName)
+        {
+            if (!_playerStats.ContainsKey(playerName)) return;
+
+            var stats = _playerStats[playerName];
+            
+            int rating = 0;
+            rating += stats.PlayerKills * 100;
+            rating -= stats.Deaths * 50;
+            rating += stats.MobKills * 5;
+            rating += (int)(stats.KDRatio * 200);
+            rating += stats.MaxKillStreak * 50;
+            rating += (int)(stats.Accuracy * 10);
+
+            stats.Rating = Math.Max(0, rating);
+        }
+
+        private string FormatTimeSpan(TimeSpan time)
+        {
+            if (time.TotalHours >= 1)
+                return $"{(int)time.TotalHours}ч {time.Minutes}м";
+            else if (time.TotalMinutes >= 1)
+                return $"{(int)time.TotalMinutes}м {time.Seconds}с";
+            else
+                return $"{time.Seconds}с";
+        }
+
+        private string GetRarityName(int rare)
+        {
+            return rare switch
+            {
+                -1 => "Серый",
+                0 => "Белый",
+                1 => "Синий",
+                2 => "Зелёный",
+                3 => "Оранжевый",
+                4 => "Светло-красный",
+                5 => "Розовый",
+                6 => "Светло-фиолетовый",
+                7 => "Лайм",
+                8 => "Жёлтый",
+                9 => "Голубой",
+                10 => "Красный",
+                11 => "Фиолетовый",
+                _ => "Неизвестный"
+            };
+        }
+
+        #endregion
+
+        #region Сохранение и загрузка данных
+
+        private void LoadConfiguration()
+        {
+            try
+            {
+                if (File.Exists(ConfigPath))
+                {
+                    string json = File.ReadAllText(ConfigPath);
+                    _config = JsonConvert.DeserializeObject<PvPConfig>(json) ?? new PvPConfig();
+                }
+                else
+                {
+                    _config = new PvPConfig();
+                    SaveConfiguration();
+                }
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка загрузки конфигурации: {ex.Message}");
+                _config = new PvPConfig();
+            }
+        }
+
+        private void SaveConfiguration()
+        {
+            try
+            {
+                string json = JsonConvert.SerializeObject(_config, Formatting.Indented);
+                File.WriteAllText(ConfigPath, json);
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка сохранения конфигурации: {ex.Message}");
+            }
+        }
+
+        private void LoadPlayerStats()
+        {
+            try
+            {
+                if (File.Exists(StatsPath))
+                {
+                    string json = File.ReadAllText(StatsPath);
+                    var stats = JsonConvert.DeserializeObject<Dictionary<string, PlayerStats>>(json);
+                    _playerStats = stats ?? new Dictionary<string, PlayerStats>();
+                }
+                else
+                {
+                    _playerStats = new Dictionary<string, PlayerStats>();
+                }
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка загрузки статистики: {ex.Message}");
+                _playerStats = new Dictionary<string, PlayerStats>();
+            }
+        }
+
+        private void SavePlayerStats()
+        {
+            try
+            {
+                string json = JsonConvert.SerializeObject(_playerStats, Formatting.Indented);
+                File.WriteAllText(StatsPath, json);
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка сохранения статистики: {ex.Message}");
+            }
+        }
+
+        private void LoadItemModifications()
+        {
+            try
+            {
+                if (File.Exists(ItemModsPath))
+                {
+                    string json = File.ReadAllText(ItemModsPath);
+                    var mods = JsonConvert.DeserializeObject<Dictionary<int, ItemModification>>(json);
+                    _itemModifications = mods ?? new Dictionary<int, ItemModification>();
+                    
+                    ApplyItemModifications();
+                }
+                else
+                {
+                    _itemModifications = new Dictionary<int, ItemModification>();
+                }
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка загрузки модификаций предметов: {ex.Message}");
+                _itemModifications = new Dictionary<int, ItemModification>();
+            }
+        }
+
+        private void SaveItemModifications()
+        {
+            try
+            {
+                string json = JsonConvert.SerializeObject(_itemModifications, Formatting.Indented);
+                File.WriteAllText(ItemModsPath, json);
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка сохранения модификаций предметов: {ex.Message}");
+            }
+        }
+
+        private void ApplyItemModifications()
+        {
+            foreach (var mod in _itemModifications.Values)
+            {
+                ApplyModificationToItem(mod);
+            }
+        }
+
+        private void ApplyModificationToItem(ItemModification mod)
+        {
+            try
+            {
+                for (int i = 0; i < Main.item.Length; i++)
+                {
+                    if (Main.item[i].netID == mod.ItemID)
+                    {
+                        if (mod.Damage.HasValue) Main.item[i].damage = mod.Damage.Value;
+                        if (mod.Defense.HasValue) Main.item[i].defense = mod.Defense.Value;
+                        if (mod.Knockback.HasValue) Main.item[i].knockBack = mod.Knockback.Value;
+                        if (mod.UseAnimation.HasValue) Main.item[i].useAnimation = mod.UseAnimation.Value;
+                        if (mod.UseTime.HasValue) Main.item[i].useTime = mod.UseTime.Value;
+                        if (mod.Scale.HasValue) Main.item[i].scale = mod.Scale.Value;
+                        if (mod.Crit.HasValue) Main.item[i].crit = mod.Crit.Value;
+                        if (mod.Value.HasValue) Main.item[i].value = mod.Value.Value;
+                        if (!string.IsNullOrEmpty(mod.CustomName)) Main.item[i].SetNameOverride(mod.CustomName);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка применения модификации: {ex.Message}");
+            }
+        }
+
+        private void SaveAllData()
+        {
+            SaveConfiguration();
+            SavePlayerStats();
+            SaveItemModifications();
+            TShockLog.ConsoleInfo("[PvP Mega Utility] Все данные сохранены!");
+        }
+
+        private void CreateBackup()
+        {
+            try
+            {
+                string backupDir = "pvp_backups";
+                if (!Directory.Exists(backupDir))
+                {
+                    Directory.CreateDirectory(backupDir);
+                }
+
+                string timestamp = DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss");
+                
+                if (File.Exists(StatsPath))
+                    File.Copy(StatsPath, Path.Combine(backupDir, $"stats_{timestamp}.json"), true);
+                
+                if (File.Exists(ItemModsPath))
+                    File.Copy(ItemModsPath, Path.Combine(backupDir, $"items_{timestamp}.json"), true);
+                
+                if (File.Exists(ConfigPath))
+                    File.Copy(ConfigPath, Path.Combine(backupDir, $"config_{timestamp}.json"), true);
+
+                TShockLog.ConsoleInfo($"[PvP] Резервная копия создана: {timestamp}");
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка создания резервной копии: {ex.Message}");
+            }
+        }
+
+        #endregion
+    }
+
+    #region Классы данных
+
+    public class PvPConfig
+    {
+        public bool EnableAutoSave { get; set; } = true;
+        public int AutoSaveInterval { get; set; } = 5;
+        public bool EnableKillStreakMessages { get; set; } = true;
+        public bool EnableStatTracking { get; set; } = true;
+        public bool EnableItemModifications { get; set; } = true;
+        public int MaxItemModifications { get; set; } = 1000;
+        public bool BroadcastKills { get; set; } = true;
+        public bool EnableRatingSystem { get; set; } = true;
+        public Dictionary<string, int> KillStreakRewards { get; set; } = new Dictionary<string, int>
+        {
+            { "5", 100 },
+            { "10", 500 },
+            { "15", 1000 }
+        };
+    }
+
+    public class PlayerStats
+    {
+        public string PlayerName { get; set; } = "";
+        public int PlayerKills { get; set; } = 0;
+        public int Deaths { get; set; } = 0;
+        public int MobKills { get; set; } = 0;
+        public long DamageDealt { get; set; } = 0;
+        public long DamageTaken { get; set; } = 0;
+        public int KillStreak { get; set; } = 0;
+        public int MaxKillStreak { get; set; } = 0;
+        public int Rating { get; set; } = 0;
+        public DateTime FirstJoin { get; set; } = DateTime.Now;
+        public DateTime LastJoin { get; set; } = DateTime.Now;
+        public TimeSpan PlayTime { get; set; } = TimeSpan.Zero;
+        public int ShotsHit { get; set; } = 0;
+        public int ShotsFired { get; set; } = 0;
+
+        [JsonIgnore]
+        public double KDRatio => Deaths == 0 ? PlayerKills : (double)PlayerKills / Deaths;
+
+        [JsonIgnore]
+        public double Accuracy => ShotsFired == 0 ? 0 : (double)ShotsHit / ShotsFired * 100;
+    }
+
+    public class ItemModification
+    {
+        public int ItemID { get; set; }
+        public string OriginalName { get; set; } = "";
+        public string? CustomName { get; set; }
+        public int? Damage { get; set; }
+        public int? Defense { get; set; }
+        public float? Knockback { get; set; }
+        public int? UseAnimation { get; set; }
+        public int? UseTime { get; set; }
+        public float? Scale { get; set; }
+        public int? Crit { get; set; }
+        public int? Value { get; set; }
+        public DateTime ModifiedDate { get; set; } = DateTime.Now;
+        public string ModifiedBy { get; set; } = "";
+    }
+
+    public class ItemGrade
+    {
+        public string Name { get; set; } = "";
+        public int Level { get; set; } = 1;
+        public Dictionary<string, float> StatMultipliers { get; set; } = new Dictionary<string, float>();
+        public List<string> SpecialEffects { get; set; } = new List<string>();
+        public Color DisplayColor { get; set; } = Color.White;
+    }
+
+    public class PvPSession
+    {
+        public string PlayerName { get; set; } = "";
+        public DateTime SessionStart { get; set; } = DateTime.Now;
+        public int SessionKills { get; set; } = 0;
+        public int SessionDeaths { get; set; } = 0;
+        public long SessionDamage { get; set; } = 0;
+    }
+
+    public class LeaderboardEntry
+    {
+        public int Rank { get; set; }
+        public string PlayerName { get; set; } = "";
+        public int Score { get; set; }
+        public double KDRatio { get; set; }
+        public int TotalKills { get; set; }
+        public int MaxStreak { get; set; }
+    }
+
+    public class ItemStatModifier
+    {
+        public float DamageMultiplier { get; set; } = 1.0f;
+        public float DefenseMultiplier { get; set; } = 1.0f;
+        public float SpeedMultiplier { get; set; } = 1.0f;
+        public float CritMultiplier { get; set; } = 1.0f;
+        public int BonusDamage { get; set; } = 0;
+        public int BonusDefense { get; set; } = 0;
+        public int BonusCrit { get; set; } = 0;
+    }
+
+    public class AchievementSystem
+    {
+        public Dictionary<string, Achievement> Achievements { get; set; } = new Dictionary<string, Achievement>();
+        public Dictionary<string, List<string>> PlayerAchievements { get; set; } = new Dictionary<string, List<string>>();
+    }
+
+    public class Achievement
+    {
+        public string ID { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string Description { get; set; } = "";
+        public int RequiredValue { get; set; } = 0;
+        public string RewardType { get; set; } = "";
+        public int RewardAmount { get; set; } = 0;
+    }
+
+    public class PvPArena
+    {
+        public string Name { get; set; } = "";
+        public Point MinPoint { get; set; }
+        public Point MaxPoint { get; set; }
+        public bool IsActive { get; set; } = false;
+        public List<string> PlayersInArena { get; set; } = new List<string>();
+        public Dictionary<string, int> ArenaScores { get; set; } = new Dictionary<string, int>();
+    }
+
+    public class WeaponBalance
+    {
+        public int ItemID { get; set; }
+        public float PvPDamageMultiplier { get; set; } = 1.0f;
+        public float PvEDamageMultiplier { get; set; } = 1.0f;
+        public bool IsDisabledInPvP { get; set; } = false;
+        public string BalanceNotes { get; set; } = "";
+    }
+
+    public class CombatLog
+    {
+        public DateTime Timestamp { get; set; }
+        public string Attacker { get; set; } = "";
+        public string Victim { get; set; } = "";
+        public int Damage { get; set; }
+        public string WeaponUsed { get; set; } = "";
+        public bool WasKill { get; set; } = false;
+    }
+
+    #endregion
+
+    #region Расширенный функционал
+
+    public static class ItemModificationExtensions
+    {
+        public static void ApplyGrade(this Item item, ItemGrade grade)
+        {
+            if (grade.StatMultipliers.ContainsKey("damage"))
+                item.damage = (int)(item.damage * grade.StatMultipliers["damage"]);
+            
+            if (grade.StatMultipliers.ContainsKey("defense"))
+                item.defense = (int)(item.defense * grade.StatMultipliers["defense"]);
+            
+            if (grade.StatMultipliers.ContainsKey("speed"))
+                item.useTime = (int)(item.useTime / grade.StatMultipliers["speed"]);
+            
+            if (grade.StatMultipliers.ContainsKey("crit"))
+                item.crit = (int)(item.crit * grade.StatMultipliers["crit"]);
+        }
+
+        public static string GetModificationSummary(this ItemModification mod)
+        {
+            var summary = new StringBuilder();
+            summary.AppendLine($"Предмет: {mod.OriginalName} (ID: {mod.ItemID})");
+            
+            if (!string.IsNullOrEmpty(mod.CustomName))
+                summary.AppendLine($"Новое название: {mod.CustomName}");
+            
+            if (mod.Damage.HasValue)
+                summary.AppendLine($"Урон: {mod.Damage.Value}");
+            
+            if (mod.Defense.HasValue)
+                summary.AppendLine($"Защита: {mod.Defense.Value}");
+            
+            if (mod.Crit.HasValue)
+                summary.AppendLine($"Крит: {mod.Crit.Value}%");
+            
+            summary.AppendLine($"Изменён: {mod.ModifiedDate:g}");
+            
+            return summary.ToString();
+        }
+    }
+
+    public static class StatsCalculator
+    {
+        public static int CalculatePlayerRating(PlayerStats stats)
+        {
+            int rating = 0;
+            
+            rating += stats.PlayerKills * 100;
+            rating -= stats.Deaths * 50;
+            rating += stats.MobKills * 5;
+            rating += (int)(stats.KDRatio * 200);
+            rating += stats.MaxKillStreak * 50;
+            rating += (int)(stats.DamageDealt / 1000);
+            rating -= (int)(stats.DamageTaken / 2000);
+            
+            return Math.Max(0, rating);
+        }
+
+        public static string GetRankTitle(int rating)
+        {
+            if (rating >= 10000) return "Легенда";
+            if (rating >= 7500) return "Мастер";
+            if (rating >= 5000) return "Эксперт";
+            if (rating >= 3000) return "Ветеран";
+            if (rating >= 1500) return "Боец";
+            if (rating >= 500) return "Новичок";
+            return "Рекрут";
+        }
+
+        public static Color GetRankColor(int rating)
+        {
+            if (rating >= 10000) return Color.Gold;
+            if (rating >= 7500) return Color.Purple;
+            if (rating >= 5000) return Color.Red;
+            if (rating >= 3000) return Color.Orange;
+            if (rating >= 1500) return Color.Blue;
+            if (rating >= 500) return Color.Green;
+            return Color.Gray;
+        }
+    }
+
+    public class StatisticsManager
+    {
+        private Dictionary<string, PlayerStats> _stats;
+        private Dictionary<string, PvPSession> _sessions;
+
+        public StatisticsManager()
+        {
+            _stats = new Dictionary<string, PlayerStats>();
+            _sessions = new Dictionary<string, PvPSession>();
+        }
+
+        public void StartSession(string playerName)
+        {
+            _sessions[playerName] = new PvPSession
+            {
+                PlayerName = playerName,
+                SessionStart = DateTime.Now
+            };
+        }
+
+        public void EndSession(string playerName)
+        {
+            if (_sessions.ContainsKey(playerName))
+            {
+                _sessions.Remove(playerName);
+            }
+        }
+
+        public PvPSession GetSession(string playerName)
+        {
+            if (_sessions.ContainsKey(playerName))
+                return _sessions[playerName];
+            
+            return new PvPSession { PlayerName = playerName };
+        }
+
+        public PlayerStats GetOrCreateStats(string playerName)
+        {
+            if (!_stats.ContainsKey(playerName))
+            {
+                _stats[playerName] = new PlayerStats { PlayerName = playerName };
+            }
+            return _stats[playerName];
+        }
+
+        public List<LeaderboardEntry> GetLeaderboard(int count = 10)
+        {
+            var entries = new List<LeaderboardEntry>();
+            var sortedStats = _stats.Values.OrderByDescending(s => s.Rating).Take(count);
+            
+            int rank = 1;
+            foreach (var stat in sortedStats)
+            {
+                entries.Add(new LeaderboardEntry
+                {
+                    Rank = rank++,
+                    PlayerName = stat.PlayerName,
+                    Score = stat.Rating,
+                    KDRatio = stat.KDRatio,
+                    TotalKills = stat.PlayerKills,
+                    MaxStreak = stat.MaxKillStreak
+                });
+            }
+            
+            return entries;
+        }
+    }
+
+    public class ItemModificationManager
+    {
+        private Dictionary<int, List<ItemModification>> _modificationHistory;
+        private Dictionary<int, ItemModification> _activeModifications;
+
+        public ItemModificationManager()
+        {
+            _modificationHistory = new Dictionary<int, List<ItemModification>>();
+            _activeModifications = new Dictionary<int, ItemModification>();
+        }
+
+        public void ApplyModification(int itemID, ItemModification modification)
+        {
+            if (!_modificationHistory.ContainsKey(itemID))
+            {
+                _modificationHistory[itemID] = new List<ItemModification>();
+            }
+
+            _modificationHistory[itemID].Add(modification);
+            _activeModifications[itemID] = modification;
+        }
+
+        public ItemModification? GetActiveModification(int itemID)
+        {
+            if (_activeModifications.ContainsKey(itemID))
+                return _activeModifications[itemID];
+            
+            return null;
+        }
+
+        public List<ItemModification> GetModificationHistory(int itemID)
+        {
+            if (_modificationHistory.ContainsKey(itemID))
+                return _modificationHistory[itemID];
+            
+            return new List<ItemModification>();
+        }
+
+        public void RevertModification(int itemID)
+        {
+            if (_activeModifications.ContainsKey(itemID))
+            {
+                _activeModifications.Remove(itemID);
+            }
+        }
+
+        public void ClearAllModifications()
+        {
+            _activeModifications.Clear();
+            _modificationHistory.Clear();
+        }
+    }
+
+    #endregion
+
+    #region Система достижений
+
+    public class AchievementManager
+    {
+        private Dictionary<string, Achievement> _achievements;
+        private Dictionary<string, HashSet<string>> _playerAchievements;
+        private const string AchievementsPath = "pvp_achievements.json";
+
+        public AchievementManager()
+        {
+            _achievements = new Dictionary<string, Achievement>();
+            _playerAchievements = new Dictionary<string, HashSet<string>>();
+            InitializeAchievements();
+            LoadPlayerAchievements();
+        }
+
+        private void InitializeAchievements()
+        {
+            _achievements["first_blood"] = new Achievement
+            {
+                ID = "first_blood",
+                Name = "Первая кровь",
+                Description = "Убейте первого игрока",
+                RequiredValue = 1,
+                RewardType = "rating",
+                RewardAmount = 100
+            };
+
+            _achievements["serial_killer"] = new Achievement
+            {
+                ID = "serial_killer",
+                Name = "Серийный убийца",
+                Description = "Убейте 100 игроков",
+                RequiredValue = 100,
+                RewardType = "rating",
+                RewardAmount = 1000
+            };
+
+            _achievements["unstoppable"] = new Achievement
+            {
+                ID = "unstoppable",
+                Name = "Неостановимый",
+                Description = "Достигните серии из 15 убийств",
+                RequiredValue = 15,
+                RewardType = "rating",
+                RewardAmount = 500
+            };
+
+            _achievements["survivor"] = new Achievement
+            {
+                ID = "survivor",
+                Name = "Выживший",
+                Description = "Получите K/D выше 5.0",
+                RequiredValue = 5,
+                RewardType = "rating",
+                RewardAmount = 750
+            };
+
+            _achievements["damage_dealer"] = new Achievement
+            {
+                ID = "damage_dealer",
+                Name = "Мастер урона",
+                Description = "Нанесите 1,000,000 урона",
+                RequiredValue = 1000000,
+                RewardType = "rating",
+                RewardAmount = 500
+            };
+
+            _achievements["tank"] = new Achievement
+            {
+                ID = "tank",
+                Name = "Танк",
+                Description = "Выдержите 500,000 урона",
+                RequiredValue = 500000,
+                RewardType = "rating",
+                RewardAmount = 300
+            };
+
+            _achievements["monster_hunter"] = new Achievement
+            {
+                ID = "monster_hunter",
+                Name = "Охотник на монстров",
+                Description = "Убейте 1000 монстров",
+                RequiredValue = 1000,
+                RewardType = "rating",
+                RewardAmount = 200
+            };
+
+            _achievements["veteran"] = new Achievement
+            {
+                ID = "veteran",
+                Name = "Ветеран",
+                Description = "Проведите в игре 100 часов",
+                RequiredValue = 360000,
+                RewardType = "rating",
+                RewardAmount = 1000
+            };
+        }
+
+        public void CheckAchievements(PlayerStats stats)
+        {
+            if (!_playerAchievements.ContainsKey(stats.PlayerName))
+            {
+                _playerAchievements[stats.PlayerName] = new HashSet<string>();
+            }
+
+            var playerAchs = _playerAchievements[stats.PlayerName];
+
+            CheckAchievement(stats, "first_blood", stats.PlayerKills >= 1, playerAchs);
+            CheckAchievement(stats, "serial_killer", stats.PlayerKills >= 100, playerAchs);
+            CheckAchievement(stats, "unstoppable", stats.MaxKillStreak >= 15, playerAchs);
+            CheckAchievement(stats, "survivor", stats.KDRatio >= 5.0, playerAchs);
+            CheckAchievement(stats, "damage_dealer", stats.DamageDealt >= 1000000, playerAchs);
+            CheckAchievement(stats, "tank", stats.DamageTaken >= 500000, playerAchs);
+            CheckAchievement(stats, "monster_hunter", stats.MobKills >= 1000, playerAchs);
+            CheckAchievement(stats, "veteran", stats.PlayTime.TotalSeconds >= 360000, playerAchs);
+        }
+
+        private void CheckAchievement(PlayerStats stats, string achId, bool condition, HashSet<string> playerAchs)
+        {
+            if (condition && !playerAchs.Contains(achId))
+            {
+                playerAchs.Add(achId);
+                var ach = _achievements[achId];
+                stats.Rating += ach.RewardAmount;
+                TShock.Utils.Broadcast($"🏆 {stats.PlayerName} получил достижение: {ach.Name}!", Color.Gold);
+                SavePlayerAchievements();
+            }
+        }
+
+        public List<Achievement> GetPlayerAchievements(string playerName)
+        {
+            if (!_playerAchievements.ContainsKey(playerName))
+                return new List<Achievement>();
+
+            return _playerAchievements[playerName]
+                .Select(id => _achievements[id])
+                .ToList();
+        }
+
+        private void LoadPlayerAchievements()
+        {
+            try
+            {
+                if (File.Exists(AchievementsPath))
+                {
+                    string json = File.ReadAllText(AchievementsPath);
+                    var data = JsonConvert.DeserializeObject<Dictionary<string, List<string>>>(json);
+                    if (data != null)
+                    {
+                        _playerAchievements = data.ToDictionary(
+                            kvp => kvp.Key,
+                            kvp => new HashSet<string>(kvp.Value)
+                        );
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка загрузки достижений: {ex.Message}");
+            }
+        }
+
+        private void SavePlayerAchievements()
+        {
+            try
+            {
+                var data = _playerAchievements.ToDictionary(
+                    kvp => kvp.Key,
+                    kvp => kvp.Value.ToList()
+                );
+                string json = JsonConvert.SerializeObject(data, Formatting.Indented);
+                File.WriteAllText(AchievementsPath, json);
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка сохранения достижений: {ex.Message}");
+            }
+        }
+    }
+
+    #endregion
+
+    #region Система арен
+
+    public class ArenaManager
+    {
+        private Dictionary<string, PvPArena> _arenas;
+        private const string ArenasPath = "pvp_arenas.json";
+
+        public ArenaManager()
+        {
+            _arenas = new Dictionary<string, PvPArena>();
+            LoadArenas();
+        }
+
+        public void CreateArena(string name, Point min, Point max)
+        {
+            _arenas[name] = new PvPArena
+            {
+                Name = name,
+                MinPoint = min,
+                MaxPoint = max,
+                IsActive = false,
+                PlayersInArena = new List<string>(),
+                ArenaScores = new Dictionary<string, int>()
+            };
+            SaveArenas();
+        }
+
+        public void DeleteArena(string name)
+        {
+            if (_arenas.ContainsKey(name))
+            {
+                _arenas.Remove(name);
+                SaveArenas();
+            }
+        }
+
+        public bool IsPlayerInArena(string playerName, int x, int y)
+        {
+            foreach (var arena in _arenas.Values)
+            {
+                if (arena.IsActive &&
+                    x >= arena.MinPoint.X && x <= arena.MaxPoint.X &&
+                    y >= arena.MinPoint.Y && y <= arena.MaxPoint.Y)
+                {
+                    if (!arena.PlayersInArena.Contains(playerName))
+                    {
+                        arena.PlayersInArena.Add(playerName);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public void PlayerLeftArena(string playerName)
+        {
+            foreach (var arena in _arenas.Values)
+            {
+                if (arena.PlayersInArena.Contains(playerName))
+                {
+                    arena.PlayersInArena.Remove(playerName);
+                }
+            }
+        }
+
+        public void RecordArenaKill(string arenaName, string killer)
+        {
+            if (_arenas.ContainsKey(arenaName))
+            {
+                var arena = _arenas[arenaName];
+                if (!arena.ArenaScores.ContainsKey(killer))
+                {
+                    arena.ArenaScores[killer] = 0;
+                }
+                arena.ArenaScores[killer]++;
+            }
+        }
+
+        public List<KeyValuePair<string, int>> GetArenaLeaderboard(string arenaName)
+        {
+            if (_arenas.ContainsKey(arenaName))
+            {
+                return _arenas[arenaName].ArenaScores
+                    .OrderByDescending(kvp => kvp.Value)
+                    .Take(10)
+                    .ToList();
+            }
+            return new List<KeyValuePair<string, int>>();
+        }
+
+        private void LoadArenas()
+        {
+            try
+            {
+                if (File.Exists(ArenasPath))
+                {
+                    string json = File.ReadAllText(ArenasPath);
+                    _arenas = JsonConvert.DeserializeObject<Dictionary<string, PvPArena>>(json) 
+                        ?? new Dictionary<string, PvPArena>();
+                }
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка загрузки арен: {ex.Message}");
+            }
+        }
+
+        private void SaveArenas()
+        {
+            try
+            {
+                string json = JsonConvert.SerializeObject(_arenas, Formatting.Indented);
+                File.WriteAllText(ArenasPath, json);
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка сохранения арен: {ex.Message}");
+            }
+        }
+    }
+
+    #endregion
+
+    #region Система балансировки оружия
+
+    public class WeaponBalanceManager
+    {
+        private Dictionary<int, WeaponBalance> _weaponBalances;
+        private const string BalancePath = "pvp_weapon_balance.json";
+
+        public WeaponBalanceManager()
+        {
+            _weaponBalances = new Dictionary<int, WeaponBalance>();
+            LoadBalances();
+            InitializeDefaultBalances();
+        }
+
+        private void InitializeDefaultBalances()
+        {
+            if (_weaponBalances.Count == 0)
+            {
+                AddBalance(3106, 0.8f, 1.0f, false, "Мета Меч - снижен урон в PvP");
+                AddBalance(3065, 0.7f, 1.0f, false, "Звёздная Ярость - снижен урон в PvP");
+                AddBalance(3389, 0.6f, 1.0f, false, "Зенит - сильно снижен урон в PvP");
+                AddBalance(3570, 0.75f, 1.0f, false, "S.D.M.G. - снижен урон в PvP");
+                AddBalance(3029, 0.8f, 1.0f, false, "Лунный Портал - снижен урон в PvP");
+            }
+        }
+
+        public void AddBalance(int itemID, float pvpMult, float pveMult, bool disabled, string notes)
+        {
+            _weaponBalances[itemID] = new WeaponBalance
+            {
+                ItemID = itemID,
+                PvPDamageMultiplier = pvpMult,
+                PvEDamageMultiplier = pveMult,
+                IsDisabledInPvP = disabled,
+                BalanceNotes = notes
+            };
+            SaveBalances();
+        }
+
+        public float GetPvPDamageMultiplier(int itemID)
+        {
+            if (_weaponBalances.ContainsKey(itemID))
+            {
+                return _weaponBalances[itemID].PvPDamageMultiplier;
+            }
+            return 1.0f;
+        }
+
+        public bool IsWeaponDisabled(int itemID)
+        {
+            if (_weaponBalances.ContainsKey(itemID))
+            {
+                return _weaponBalances[itemID].IsDisabledInPvP;
+            }
+            return false;
+        }
+
+        private void LoadBalances()
+        {
+            try
+            {
+                if (File.Exists(BalancePath))
+                {
+                    string json = File.ReadAllText(BalancePath);
+                    _weaponBalances = JsonConvert.DeserializeObject<Dictionary<int, WeaponBalance>>(json)
+                        ?? new Dictionary<int, WeaponBalance>();
+                }
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка загрузки балансировки: {ex.Message}");
+            }
+        }
+
+        private void SaveBalances()
+        {
+            try
+            {
+                string json = JsonConvert.SerializeObject(_weaponBalances, Formatting.Indented);
+                File.WriteAllText(BalancePath, json);
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка сохранения балансировки: {ex.Message}");
+            }
+        }
+    }
+
+    #endregion
+
+    #region Система логирования боёв
+
+    public class CombatLogger
+    {
+        private List<CombatLog> _logs;
+        private const string LogsPath = "pvp_combat_logs.json";
+        private const int MaxLogs = 10000;
+
+        public CombatLogger()
+        {
+            _logs = new List<CombatLog>();
+            LoadLogs();
+        }
+
+        public void LogCombat(string attacker, string victim, int damage, string weapon, bool wasKill)
+        {
+            _logs.Add(new CombatLog
+            {
+                Timestamp = DateTime.Now,
+                Attacker = attacker,
+                Victim = victim,
+                Damage = damage,
+                WeaponUsed = weapon,
+                WasKill = wasKill
+            });
+
+            if (_logs.Count > MaxLogs)
+            {
+                _logs.RemoveAt(0);
+            }
+
+            if (_logs.Count % 100 == 0)
+            {
+                SaveLogs();
+            }
+        }
+
+        public List<CombatLog> GetPlayerCombatHistory(string playerName, int count = 50)
+        {
+            return _logs
+                .Where(log => log.Attacker == playerName || log.Victim == playerName)
+                .OrderByDescending(log => log.Timestamp)
+                .Take(count)
+                .ToList();
+        }
+
+        public List<CombatLog> GetRecentKills(int count = 20)
+        {
+            return _logs
+                .Where(log => log.WasKill)
+                .OrderByDescending(log => log.Timestamp)
+                .Take(count)
+                .ToList();
+        }
+
+        public Dictionary<string, int> GetWeaponUsageStats()
+        {
+            return _logs
+                .GroupBy(log => log.WeaponUsed)
+                .ToDictionary(g => g.Key, g => g.Count())
+                .OrderByDescending(kvp => kvp.Value)
+                .Take(10)
+                .ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
+        }
+
+        private void LoadLogs()
+        {
+            try
+            {
+                if (File.Exists(LogsPath))
+                {
+                    string json = File.ReadAllText(LogsPath);
+                    _logs = JsonConvert.DeserializeObject<List<CombatLog>>(json) ?? new List<CombatLog>();
+                }
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка загрузки логов: {ex.Message}");
+            }
+        }
+
+        private void SaveLogs()
+        {
+            try
+            {
+                string json = JsonConvert.SerializeObject(_logs.Take(MaxLogs).ToList(), Formatting.Indented);
+                File.WriteAllText(LogsPath, json);
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка сохранения логов: {ex.Message}");
+            }
+        }
+    }
+
+    #endregion
+
+    #region Система кланов
+
+    public class ClanSystem
+    {
+        private Dictionary<string, Clan> _clans;
+        private Dictionary<string, string> _playerClans;
+        private const string ClansPath = "pvp_clans.json";
+
+        public ClanSystem()
+        {
+            _clans = new Dictionary<string, Clan>();
+            _playerClans = new Dictionary<string, string>();
+            LoadClans();
+        }
+
+        public void CreateClan(string clanName, string leaderName)
+        {
+            if (_clans.ContainsKey(clanName))
+            {
+                return;
+            }
+
+            _clans[clanName] = new Clan
+            {
+                Name = clanName,
+                Leader = leaderName,
+                Members = new List<string> { leaderName },
+                CreatedDate = DateTime.Now,
+                ClanRating = 0,
+                ClanKills = 0,
+                ClanDeaths = 0
+            };
+
+            _playerClans[leaderName] = clanName;
+            SaveClans();
+        }
+
+        public void AddMember(string clanName, string playerName)
+        {
+            if (_clans.ContainsKey(clanName) && !_playerClans.ContainsKey(playerName))
+            {
+                _clans[clanName].Members.Add(playerName);
+                _playerClans[playerName] = clanName;
+                SaveClans();
+            }
+        }
+
+        public void RemoveMember(string playerName)
+        {
+            if (_playerClans.ContainsKey(playerName))
+            {
+                string clanName = _playerClans[playerName];
+                if (_clans.ContainsKey(clanName))
+                {
+                    _clans[clanName].Members.Remove(playerName);
+                    if (_clans[clanName].Members.Count == 0)
+                    {
+                        _clans.Remove(clanName);
+                    }
+                }
+                _playerClans.Remove(playerName);
+                SaveClans();
+            }
+        }
+
+        public void RecordClanKill(string clanName)
+        {
+            if (_clans.ContainsKey(clanName))
+            {
+                _clans[clanName].ClanKills++;
+                _clans[clanName].ClanRating += 10;
+                SaveClans();
+            }
+        }
+
+        public void RecordClanDeath(string clanName)
+        {
+            if (_clans.ContainsKey(clanName))
+            {
+                _clans[clanName].ClanDeaths++;
+                _clans[clanName].ClanRating = Math.Max(0, _clans[clanName].ClanRating - 5);
+                SaveClans();
+            }
+        }
+
+        public string? GetPlayerClan(string playerName)
+        {
+            if (_playerClans.ContainsKey(playerName))
+            {
+                return _playerClans[playerName];
+            }
+            return null;
+        }
+
+        public Clan? GetClan(string clanName)
+        {
+            if (_clans.ContainsKey(clanName))
+            {
+                return _clans[clanName];
+            }
+            return null;
+        }
+
+        public List<Clan> GetTopClans(int count = 10)
+        {
+            return _clans.Values
+                .OrderByDescending(c => c.ClanRating)
+                .Take(count)
+                .ToList();
+        }
+
+        private void LoadClans()
+        {
+            try
+            {
+                if (File.Exists(ClansPath))
+                {
+                    string json = File.ReadAllText(ClansPath);
+                    var data = JsonConvert.DeserializeObject<ClanSystemData>(json);
+                    if (data != null)
+                    {
+                        _clans = data.Clans;
+                        _playerClans = data.PlayerClans;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка загрузки кланов: {ex.Message}");
+            }
+        }
+
+        private void SaveClans()
+        {
+            try
+            {
+                var data = new ClanSystemData
+                {
+                    Clans = _clans,
+                    PlayerClans = _playerClans
+                };
+                string json = JsonConvert.SerializeObject(data, Formatting.Indented);
+                File.WriteAllText(ClansPath, json);
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка сохранения кланов: {ex.Message}");
+            }
+        }
+    }
+
+    public class Clan
+    {
+        public string Name { get; set; } = "";
+        public string Leader { get; set; } = "";
+        public List<string> Members { get; set; } = new List<string>();
+        public DateTime CreatedDate { get; set; }
+        public int ClanRating { get; set; }
+        public int ClanKills { get; set; }
+        public int ClanDeaths { get; set; }
+        public string ClanTag { get; set; } = "";
+        public Color ClanColor { get; set; } = Color.White;
+
+        [JsonIgnore]
+        public double ClanKD => ClanDeaths == 0 ? ClanKills : (double)ClanKills / ClanDeaths;
+    }
+
+    public class ClanSystemData
+    {
+        public Dictionary<string, Clan> Clans { get; set; } = new Dictionary<string, Clan>();
+        public Dictionary<string, string> PlayerClans { get; set; } = new Dictionary<string, string>();
+    }
+
+    #endregion
+
+    #region Система турниров
+
+    public class TournamentSystem
+    {
+        private Dictionary<string, Tournament> _tournaments;
+        private const string TournamentsPath = "pvp_tournaments.json";
+
+        public TournamentSystem()
+        {
+            _tournaments = new Dictionary<string, Tournament>();
+            LoadTournaments();
+        }
+
+        public void CreateTournament(string name, int maxPlayers, int prizeRating)
+        {
+            _tournaments[name] = new Tournament
+            {
+                Name = name,
+                MaxPlayers = maxPlayers,
+                Participants = new List<string>(),
+                Brackets = new Dictionary<string, string>(),
+                Winners = new Dictionary<int, string>(),
+                PrizeRating = prizeRating,
+                Status = TournamentStatus.Registration,
+                CreatedDate = DateTime.Now
+            };
+            SaveTournaments();
+        }
+
+        public bool RegisterPlayer(string tournamentName, string playerName)
+        {
+            if (!_tournaments.ContainsKey(tournamentName))
+                return false;
+
+            var tournament = _tournaments[tournamentName];
+            if (tournament.Status != TournamentStatus.Registration)
+                return false;
+
+            if (tournament.Participants.Count >= tournament.MaxPlayers)
+                return false;
+
+            if (!tournament.Participants.Contains(playerName))
+            {
+                tournament.Participants.Add(playerName);
+                SaveTournaments();
+                return true;
+            }
+
+            return false;
+        }
+
+        public void StartTournament(string tournamentName)
+        {
+            if (!_tournaments.ContainsKey(tournamentName))
+                return;
+
+            var tournament = _tournaments[tournamentName];
+            tournament.Status = TournamentStatus.InProgress;
+            GenerateBrackets(tournament);
+            SaveTournaments();
+        }
+
+        private void GenerateBrackets(Tournament tournament)
+        {
+            var shuffled = tournament.Participants.OrderBy(x => Guid.NewGuid()).ToList();
+            for (int i = 0; i < shuffled.Count - 1; i += 2)
+            {
+                tournament.Brackets[shuffled[i]] = shuffled[i + 1];
+            }
+        }
+
+        public void RecordMatch(string tournamentName, string winner, string loser)
+        {
+            if (!_tournaments.ContainsKey(tournamentName))
+                return;
+
+            var tournament = _tournaments[tournamentName];
+            tournament.Brackets.Remove(winner);
+            tournament.Brackets.Remove(loser);
+            
+            if (tournament.Brackets.Count == 0)
+            {
+                tournament.Winners[1] = winner;
+                tournament.Status = TournamentStatus.Completed;
+            }
+
+            SaveTournaments();
+        }
+
+        public Tournament? GetTournament(string name)
+        {
+            if (_tournaments.ContainsKey(name))
+                return _tournaments[name];
+            return null;
+        }
+
+        private void LoadTournaments()
+        {
+            try
+            {
+                if (File.Exists(TournamentsPath))
+                {
+                    string json = File.ReadAllText(TournamentsPath);
+                    _tournaments = JsonConvert.DeserializeObject<Dictionary<string, Tournament>>(json)
+                        ?? new Dictionary<string, Tournament>();
+                }
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка загрузки турниров: {ex.Message}");
+            }
+        }
+
+        private void SaveTournaments()
+        {
+            try
+            {
+                string json = JsonConvert.SerializeObject(_tournaments, Formatting.Indented);
+                File.WriteAllText(TournamentsPath, json);
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка сохранения турниров: {ex.Message}");
+            }
+        }
+    }
+
+    public class Tournament
+    {
+        public string Name { get; set; } = "";
+        public int MaxPlayers { get; set; }
+        public List<string> Participants { get; set; } = new List<string>();
+        public Dictionary<string, string> Brackets { get; set; } = new Dictionary<string, string>();
+        public Dictionary<int, string> Winners { get; set; } = new Dictionary<int, string>();
+        public int PrizeRating { get; set; }
+        public TournamentStatus Status { get; set; }
+        public DateTime CreatedDate { get; set; }
+    }
+
+    public enum TournamentStatus
+    {
+        Registration,
+        InProgress,
+        Completed,
+        Cancelled
+    }
+
+    #endregion
+
+    #region Расширенная аналитика
+
+    public class AnalyticsSystem
+    {
+        private Dictionary<string, DailyStats> _dailyStats;
+        private const string AnalyticsPath = "pvp_analytics.json";
+
+        public AnalyticsSystem()
+        {
+            _dailyStats = new Dictionary<string, DailyStats>();
+            LoadAnalytics();
+        }
+
+        public void RecordKill(string date, string killer, string victim)
+        {
+            if (!_dailyStats.ContainsKey(date))
+            {
+                _dailyStats[date] = new DailyStats { Date = date };
+            }
+
+            _dailyStats[date].TotalKills++;
+            _dailyStats[date].ActivePlayers.Add(killer);
+            _dailyStats[date].ActivePlayers.Add(victim);
+        }
+
+        public void RecordDamage(string date, long damage)
+        {
+            if (!_dailyStats.ContainsKey(date))
+            {
+                _dailyStats[date] = new DailyStats { Date = date };
+            }
+
+            _dailyStats[date].TotalDamage += damage;
+        }
+
+        public DailyStats? GetDayStats(string date)
+        {
+            if (_dailyStats.ContainsKey(date))
+                return _dailyStats[date];
+            return null;
+        }
+
+        public List<DailyStats> GetWeeklyStats()
+        {
+            var today = DateTime.Now;
+            var weekAgo = today.AddDays(-7);
+            
+            return _dailyStats.Values
+                .Where(s => DateTime.Parse(s.Date) >= weekAgo)
+                .OrderByDescending(s => s.Date)
+                .ToList();
+        }
+
+        private void LoadAnalytics()
+        {
+            try
+            {
+                if (File.Exists(AnalyticsPath))
+                {
+                    string json = File.ReadAllText(AnalyticsPath);
+                    _dailyStats = JsonConvert.DeserializeObject<Dictionary<string, DailyStats>>(json)
+                        ?? new Dictionary<string, DailyStats>();
+                }
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка загрузки аналитики: {ex.Message}");
+            }
+        }
+
+        public void SaveAnalytics()
+        {
+            try
+            {
+                string json = JsonConvert.SerializeObject(_dailyStats, Formatting.Indented);
+                File.WriteAllText(AnalyticsPath, json);
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка сохранения аналитики: {ex.Message}");
+            }
+        }
+    }
+
+    public class DailyStats
+    {
+        public string Date { get; set; } = "";
+        public int TotalKills { get; set; }
+        public long TotalDamage { get; set; }
+        public HashSet<string> ActivePlayers { get; set; } = new HashSet<string>();
+        public int TotalDeaths { get; set; }
+        public int TotalMobKills { get; set; }
+    }
+
+    #endregion
+
+    #region Система наград и прогрессии
+
+    public class RewardSystem
+    {
+        private Dictionary<string, PlayerProgression> _progressions;
+        private const string ProgressionPath = "pvp_progression.json";
+
+        public RewardSystem()
+        {
+            _progressions = new Dictionary<string, PlayerProgression>();
+            LoadProgressions();
+        }
+
+        public void UpdateProgression(string playerName, PlayerStats stats)
+        {
+            if (!_progressions.ContainsKey(playerName))
+            {
+                _progressions[playerName] = new PlayerProgression
+                {
+                    PlayerName = playerName,
+                    CurrentLevel = 1,
+                    Experience = 0,
+                    Prestige = 0
+                };
+            }
+
+            var prog = _progressions[playerName];
+            
+            int exp = CalculateExperience(stats);
+            prog.Experience = exp;
+            prog.CurrentLevel = CalculateLevel(exp);
+            
+            SaveProgressions();
+        }
+
+        private int CalculateExperience(PlayerStats stats)
+        {
+            int exp = 0;
+            exp += stats.PlayerKills * 100;
+            exp += stats.MobKills * 5;
+            exp += (int)(stats.DamageDealt / 1000);
+            exp += stats.MaxKillStreak * 50;
+            return exp;
+        }
+
+        private int CalculateLevel(int experience)
+        {
+            return (int)(Math.Sqrt(experience / 100) + 1);
+        }
+
+        public PlayerProgression? GetProgression(string playerName)
+        {
+            if (_progressions.ContainsKey(playerName))
+                return _progressions[playerName];
+            return null;
+        }
+
+        public void GrantPrestige(string playerName)
+        {
+            if (_progressions.ContainsKey(playerName))
+            {
+                var prog = _progressions[playerName];
+                prog.Prestige++;
+                prog.CurrentLevel = 1;
+                prog.Experience = 0;
+                SaveProgressions();
+            }
+        }
+
+        private void LoadProgressions()
+        {
+            try
+            {
+                if (File.Exists(ProgressionPath))
+                {
+                    string json = File.ReadAllText(ProgressionPath);
+                    _progressions = JsonConvert.DeserializeObject<Dictionary<string, PlayerProgression>>(json)
+                        ?? new Dictionary<string, PlayerProgression>();
+                }
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка загрузки прогрессии: {ex.Message}");
+            }
+        }
+
+        private void SaveProgressions()
+        {
+            try
+            {
+                string json = JsonConvert.SerializeObject(_progressions, Formatting.Indented);
+                File.WriteAllText(ProgressionPath, json);
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка сохранения прогрессии: {ex.Message}");
+            }
+        }
+    }
+
+    public class PlayerProgression
+    {
+        public string PlayerName { get; set; } = "";
+        public int CurrentLevel { get; set; }
+        public int Experience { get; set; }
+        public int Prestige { get; set; }
+        public DateTime LastLevelUp { get; set; }
+        public List<string> UnlockedPerks { get; set; } = new List<string>();
+    }
+
+    #endregion
+
+    #region Система банов предметов
+
+    public class ItemBanSystem
+    {
+        private HashSet<int> _bannedItems;
+        private Dictionary<string, HashSet<int>> _playerBannedItems;
+        private const string BansPath = "pvp_banned_items.json";
+
+        public ItemBanSystem()
+        {
+            _bannedItems = new HashSet<int>();
+            _playerBannedItems = new Dictionary<string, HashSet<int>>();
+            LoadBans();
+        }
+
+        public void BanItem(int itemID)
+        {
+            _bannedItems.Add(itemID);
+            SaveBans();
+        }
+
+        public void UnbanItem(int itemID)
+        {
+            _bannedItems.Remove(itemID);
+            SaveBans();
+        }
+
+        public bool IsItemBanned(int itemID)
+        {
+            return _bannedItems.Contains(itemID);
+        }
+
+        public void BanItemForPlayer(string playerName, int itemID)
+        {
+            if (!_playerBannedItems.ContainsKey(playerName))
+            {
+                _playerBannedItems[playerName] = new HashSet<int>();
+            }
+            _playerBannedItems[playerName].Add(itemID);
+            SaveBans();
+        }
+
+        public bool IsItemBannedForPlayer(string playerName, int itemID)
+        {
+            if (_playerBannedItems.ContainsKey(playerName))
+            {
+                return _playerBannedItems[playerName].Contains(itemID);
+            }
+            return false;
+        }
+
+        private void LoadBans()
+        {
+            try
+            {
+                if (File.Exists(BansPath))
+                {
+                    string json = File.ReadAllText(BansPath);
+                    var data = JsonConvert.DeserializeObject<ItemBanData>(json);
+                    if (data != null)
+                    {
+                        _bannedItems = data.GlobalBans;
+                        _playerBannedItems = data.PlayerBans;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка загрузки банов: {ex.Message}");
+            }
+        }
+
+        private void SaveBans()
+        {
+            try
+            {
+                var data = new ItemBanData
+                {
+                    GlobalBans = _bannedItems,
+                    PlayerBans = _playerBannedItems
+                };
+                string json = JsonConvert.SerializeObject(data, Formatting.Indented);
+                File.WriteAllText(BansPath, json);
+            }
+            catch (Exception ex)
+            {
+                TShockLog.ConsoleError($"[PvP] Ошибка сохранения банов: {ex.Message}");
+            }
+        }
+    }
+
+    public class ItemBanData
+    {
+        public HashSet<int> GlobalBans { get; set; } = new HashSet<int>();
+        public Dictionary<string, HashSet<int>> PlayerBans { get; set; } = new Dictionary<string, HashSet<int>>();
+    }
+
+    #endregion
+
+    #region Утилиты и хелперы
+
+    public static class PvPUtilities
+    {
+        public static string FormatTimeAgo(DateTime time)
+        {
+            var span = DateTime.Now - time;
+            
+            if (span.TotalDays >= 365)
+                return $"{(int)(span.TotalDays / 365)} год(а) назад";
+            if (span.TotalDays >= 30)
+                return $"{(int)(span.TotalDays / 30)} мес. назад";
+            if (span.TotalDays >= 1)
+                return $"{(int)span.TotalDays} дн. назад";
+            if (span.TotalHours >= 1)
+                return $"{(int)span.TotalHours} ч. назад";
+            if (span.TotalMinutes >= 1)
+                return $"{(int)span.TotalMinutes} мин. назад";
+            
+            return "только что";
+        }
+
+        public static string GetProgressBar(int current, int max, int length = 20)
+        {
+            int filled = (int)((double)current / max * length);
+            filled = Math.Min(filled, length);
+            
+            return $"[{new string('█', filled)}{new string('░', length - filled)}]";
+        }
+
+        public static Color GetRatingColor(int rating)
+        {
+            if (rating >= 10000) return new Color(255, 215, 0); // Золотой
+            if (rating >= 7500) return new Color(147, 112, 219); // Фиолетовый
+            if (rating >= 5000) return new Color(220, 20, 60); // Красный
+            if (rating >= 3000) return new Color(255, 140, 0); // Оранжевый
+            if (rating >= 1500) return new Color(30, 144, 255); // Синий
+            if (rating >= 500) return new Color(50, 205, 50); // Зелёный
+            return new Color(128, 128, 128); // Серый
+        }
+
+        public static string GetKDRatioDescription(double kd)
+        {
+            if (kd >= 10.0) return "Легендарный";
+            if (kd >= 5.0) return "Элитный";
+            if (kd >= 3.0) return "Отличный";
+            if (kd >= 2.0) return "Хороший";
+            if (kd >= 1.0) return "Средний";
+            if (kd >= 0.5) return "Ниже среднего";
+            return "Новичок";
+        }
+
+        public static int CalculateDamageReduction(int defense)
+        {
+            return (int)(defense * 0.5);
+        }
+
+        public static bool IsValidPlayerName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                return false;
+            if (name.Length < 3 || name.Length > 20)
+                return false;
+            return true;
+        }
+
+        public static string SanitizeInput(string input)
+        {
+            if (string.IsNullOrEmpty(input))
+                return "";
+            
+            return input.Trim()
+                .Replace("<", "")
+                .Replace(">", "")
+                .Replace("&", "")
+                .Replace("\"", "")
+                .Replace("'", "");
+        }
+    }
+
+    public static class MessageFormatter
+    {
+        public static void SendFormattedMessage(TSPlayer player, string title, List<string> messages)
+        {
+            player.SendInfoMessage("═══════════════════════════════════");
+            player.SendInfoMessage($"★ {title} ★");
+            player.SendInfoMessage("═══════════════════════════════════");
+            
+            foreach (var msg in messages)
+            {
+                player.SendSuccessMessage(msg);
+            }
+            
+            player.SendInfoMessage("═══════════════════════════════════");
+        }
+
+        public static void SendErrorBox(TSPlayer player, string error)
+        {
+            player.SendErrorMessage("╔═══════════════════════════════════╗");
+            player.SendErrorMessage($"║ ❌ {error.PadRight(32)} ║");
+            player.SendErrorMessage("╚═══════════════════════════════════╝");
+        }
+
+        public static void SendSuccessBox(TSPlayer player, string message)
+        {
+            player.SendSuccessMessage("╔═══════════════════════════════════╗");
+            player.SendSuccessMessage($"║ ✓ {message.PadRight(33)} ║");
+            player.SendSuccessMessage("╚═══════════════════════════════════╝");
+        }
+    }
+
+    #endregion
+}
