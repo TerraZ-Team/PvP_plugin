@@ -46,6 +46,13 @@ public sealed partial class ArenasPlugin
         var account = session.Player.Account;
         int id = account?.Id.Value ?? 0;
         if (id == session.Account && (id == 0 || tags.ContainsKey(session.Id))) return;
+        // Everything done so far belongs to the previous account.
+        if (session.Account != 0 && id != session.Account)
+        {
+            AbandonFight(session);
+            OwePending(session);
+            session.Issued.Clear();
+        }
         session.Account = id;
         if (account is null) { tags.TryRemove(session.Id, out _); return; }
         // Account names are stored in lower case.

@@ -34,6 +34,8 @@ internal sealed class Session(Guid id)
     public Guid LastAttacker;
     /// <summary>Destination after the respawn or the end of a duel.</summary>
     public PlayerPosition? ReturnTo;
+    /// <summary>Last position inside the free arena.</summary>
+    public PlayerPosition ArenaPosition;
 
     /// <summary>Worn armor and accessories.</summary>
     public int[] Gear = [];
@@ -43,7 +45,6 @@ internal sealed class Session(Guid id)
     public readonly Dictionary<int, int> Issued = [];
     public readonly List<OwedItem> Pending = [];
     public DateTime IssuedAt;
-    public volatile bool Busy;
 
     public readonly Dictionary<string, DateTime> Notices = [];
 }
@@ -51,7 +52,7 @@ internal sealed class Session(Guid id)
 [ApiVersion(1, 0)]
 public sealed partial class ArenasPlugin : VegaPlugin
 {
-    private const string AdminPermission = "pvp.admin";
+    private const string AdminPermission = "pvp.admin", UnsavedFile = "unsaved.json";
 
     private readonly Dictionary<Guid, Session> sessions = [];
     private Dictionary<int, RegionSnapshot> regions = [];
@@ -97,9 +98,18 @@ public sealed partial class ArenasPlugin : VegaPlugin
         RegisterCommands();
     }
 
-    protected override async ValueTask OnStoppingAsync(CancellationToken cancellationToken)
+    // The database is already closed for a stopping plugin, so the latest changes wait in a file until the next start.
+    protected override ValueTask OnStoppingAsync(CancellationToken cancellationToken)
     {
-        if (ready) await FlushAsync(cancellationToken);
+        if (!ready) return ValueTask.CompletedTask;
+        foreach (var session in sessions.Values) OwePending(session);
+        var unsaved = new UnsavedData
+        {
+            Profiles = profiles.Unsaved(), Arenas = arenas.Unsaved(), Portals = portals.Unsaved(), World = worldState.Unsaved(), Balance = balance.Unsaved(),
+            History = balanceHistory.Unsaved(), Kits = kits.Unsaved(), Backups = backups.Unsaved(), Seasons = seasons.Unsaved()
+        };
+        if (!unsaved.IsEmpty) Storage.SaveJson(UnsavedFile, unsaved);
+        return ValueTask.CompletedTask;
     }
 
     private async ValueTask SaveAsync(CancellationToken ct)
@@ -125,6 +135,22 @@ public sealed partial class ArenasPlugin : VegaPlugin
         await kits.LoadAsync(ct);
         await backups.LoadAsync(ct);
         await seasons.LoadAsync(ct);
+        string file = Path.Combine(Storage.DataDirectory, UnsavedFile);
+        if (File.Exists(file))
+        {
+            var unsaved = Storage.LoadJson(UnsavedFile, () => new UnsavedData());
+            profiles.Restore(unsaved.Profiles);
+            arenas.Restore(unsaved.Arenas);
+            portals.Restore(unsaved.Portals);
+            worldState.Restore(unsaved.World);
+            balance.Restore(unsaved.Balance);
+            balanceHistory.Restore(unsaved.History);
+            kits.Restore(unsaved.Kits);
+            backups.Restore(unsaved.Backups);
+            seasons.Restore(unsaved.Seasons);
+            await FlushAsync(ct);
+            File.Delete(file);
+        }
         ready = true;
         Log.Info($"Loaded {arenas.Count} arenas, {profiles.Count} players and {balance.Count} balance rules.");
     }
@@ -157,6 +183,7 @@ public sealed partial class ArenasPlugin : VegaPlugin
         }
         foreach (var session in sessions.Values.Where(session => !online.Contains(session.Id)).ToArray()) Leave(session);
 
+        foreach (var session in sessions.Values) if (session.Pending.Count > 0) CheckInventory(session);
         foreach (var session in sessions.Values) if (session.Duel is null) Roam(session);
         foreach (var duel in duels.ToArray()) StepDuel(duel);
         foreach (var session in sessions.Values) ApplyPvp(session);
@@ -176,12 +203,19 @@ public sealed partial class ArenasPlugin : VegaPlugin
 
     private void Leave(Session session)
     {
+        sessions.Remove(session.Id);
+        AbandonFight(session);
+        OwePending(session);
+        tags.TryRemove(session.Id, out _);
+    }
+
+    /// <summary>Leaving the server or the account during a fight counts as a defeat.</summary>
+    private void AbandonFight(Session session)
+    {
         if (session.Duel is { } duel) Advance(duel, duel.Match.Forfeit(duel.SideOf(session)));
         else if (session.Arena is not null && now < session.CombatUntil) CreditKill(session);
-        if (session.Pending.Count > 0 && ProfileOf(session) is { } profile)
-            Save(session, profile with { Owed = [.. profile.Owed, .. session.Pending] });
-        tags.TryRemove(session.Id, out _);
-        sessions.Remove(session.Id);
+        CancelPending(session, "соперник вышел");
+        LeaveQueue(session);
     }
 
     // Lobby, portals and free arenas.
@@ -211,7 +245,15 @@ public sealed partial class ArenasPlugin : VegaPlugin
         var arena = arenas.All.Select(item => item.Value).FirstOrDefault(item => item is { Kind: ArenaKind.Ffa, Disabled: false } && Inside(player, item.Region));
         // A player cannot run away from a fight into the safe zone or out of the arena.
         bool fighting = session.Arena is not null && now < session.CombatUntil;
-        if (arena is not null || !fighting) session.Arena = arena;
+        if (arena is not null) session.ArenaPosition = player.Position;
+        else if (fighting)
+        {
+            // Walking out, a mirror or a potion must not end a fight.
+            _ = player.TeleportAsync(session.ArenaPosition);
+            Notice(session, "Из боя нельзя уйти с арены.");
+            return;
+        }
+        session.Arena = arena;
         session.WantPvp = fighting || arena is not null && !(arena.SafeRegion is { } safe && Inside(player, safe));
 
         if (duels.Any(duel => Inside(player, duel.Arena.Region)))
@@ -353,7 +395,7 @@ public sealed partial class ArenasPlugin : VegaPlugin
         }
         if (ProfileOf(victim) is { } loser) Save(victim, loser with { Deaths = loser.Deaths + 1 });
         killer.Player.SendMessage($"Убит {victim.Player.Name}{(xp > 0 ? $", +{xp} опыта" : "")}.", MessageSeverity.Success);
-        victim.Player.SendMessage($"Тебя убил {killer.Player.Name}.", MessageSeverity.Error);
+        if (sessions.ContainsKey(victim.Id)) victim.Player.SendMessage($"Тебя убил {killer.Player.Name}.", MessageSeverity.Error);
     }
 
     private CommandPolicyDecision AllowCommand(PlayerCommandContext command)

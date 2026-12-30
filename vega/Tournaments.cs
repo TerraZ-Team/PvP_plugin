@@ -80,9 +80,10 @@ public sealed partial class ArenasPlugin
                 Broadcast($"{current.StageName(node)}: {current.Players[first]} против {current.Players[second]}.", TournamentColor);
             if (left is not null && right is not null)
             {
+                current.Waiting[node] = now;
                 if (InDuel(left) || InDuel(right)) continue;
                 current.Playing.Add(node);
-                AddDuel(new(left, right, node == 1 ? current.FinalBestOf : current.BestOf, DuelKind.Tournament, false, node));
+                AddDuel(new(left, right, node == 1 ? current.FinalBestOf : current.BestOf, DuelKind.Tournament, false, current, node));
             }
             else if (now - current.Waiting[node] >= TimeSpan.FromSeconds(Config.TournamentNoShowSeconds))
             {
@@ -98,15 +99,16 @@ public sealed partial class ArenasPlugin
 
     private Session? FindSession(int account) => sessions.Values.FirstOrDefault(session => session.Account == account);
 
-    private void ReportTournament(int node, int winner)
+    private void ReportTournament(DuelRequest request, int winner)
     {
-        if (tournament is { Bracket: { } bracket } current && current.Playing.Remove(node)) bracket.Report(node, winner);
+        // The tournament could have been cancelled and replaced during the duel.
+        if (tournament is { Bracket: { } bracket } current && current == request.Tournament && current.Playing.Remove(request.Node)) bracket.Report(request.Node, winner);
     }
 
     /// <summary>The players of a match that has not started left. They get the usual time to come back.</summary>
-    private void ReturnToBracket(int node)
+    private void ReturnToBracket(DuelRequest request)
     {
-        if (tournament is { } current && current.Playing.Remove(node)) current.Waiting[node] = now;
+        if (tournament is { } current && current == request.Tournament && current.Playing.Remove(request.Node)) current.Waiting[request.Node] = now;
     }
 
     private void FinishTournament(Tournament current, Bracket bracket)

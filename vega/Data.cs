@@ -70,12 +70,30 @@ public sealed record Profile
 
 public sealed record OwedItem(int Type, int Prefix);
 
+/// <param name="Loadout">Equipment set the items were worn in. Null for kits, which fit any set.</param>
+public sealed record Kit(string Name, KitItem[] Items, int? Loadout = null);
 public sealed record KitItem(int Slot, int Type, int Stack, byte Prefix);
-public sealed record Kit(string Name, KitItem[] Items);
 
 public sealed record BalanceChange(string Key, string Text, string Author, DateTime At);
 
 public sealed record SeasonResult(int Season, DateTime Started, DateTime Ended, string[] Rating, string[] Tournaments);
+
+/// <summary>Changes made after the last save, kept in a file while the server is stopped.</summary>
+public sealed record UnsavedData
+{
+    public Dictionary<string, Profile?> Profiles { get; init; } = [];
+    public Dictionary<string, Arena?> Arenas { get; init; } = [];
+    public Dictionary<string, Portal?> Portals { get; init; } = [];
+    public Dictionary<string, WorldState?> World { get; init; } = [];
+    public Dictionary<string, BalanceRule?> Balance { get; init; } = [];
+    public Dictionary<string, BalanceChange?> History { get; init; } = [];
+    public Dictionary<string, Kit?> Kits { get; init; } = [];
+    public Dictionary<string, Kit?> Backups { get; init; } = [];
+    public Dictionary<string, SeasonResult?> Seasons { get; init; } = [];
+
+    internal bool IsEmpty => Profiles.Count + Arenas.Count + Portals.Count + World.Count + Balance.Count + History.Count + Kits.Count +
+        Backups.Count + Seasons.Count == 0;
+}
 
 /// <summary>All records of one collection in memory. The game reads and changes them directly, FlushAsync saves changes later.</summary>
 internal sealed class Store<T>(IPluginData data, string name) where T : class
@@ -83,7 +101,8 @@ internal sealed class Store<T>(IPluginData data, string name) where T : class
     private const int CommitSize = 32;
     private readonly PluginCollection<T> collection = data.Collection<T>(name);
     private readonly ConcurrentDictionary<string, T> values = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, byte> changed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, long> changed = new(StringComparer.OrdinalIgnoreCase);
+    private long version;
     // Only the loading and saving task uses revisions.
     private readonly Dictionary<string, long> revisions = new(StringComparer.OrdinalIgnoreCase);
 
@@ -91,13 +110,23 @@ internal sealed class Store<T>(IPluginData data, string name) where T : class
     public IEnumerable<KeyValuePair<string, T>> All => values;
     public int Count => values.Count;
 
-    public void Set(string key, T value) { values[key] = value; changed[key] = 0; }
+    public void Set(string key, T value) { values[key] = value; Mark(key); }
 
     public bool Remove(string key)
     {
         if (!values.TryRemove(key, out _)) return false;
-        changed[key] = 0;
+        Mark(key);
         return true;
+    }
+
+    private void Mark(string key) => changed[key] = Interlocked.Increment(ref version);
+
+    /// <summary>Changes that are not in the database yet. Null means a deleted record.</summary>
+    public Dictionary<string, T?> Unsaved() => changed.Keys.ToDictionary(key => key, key => this[key]);
+
+    public void Restore(Dictionary<string, T?> unsaved)
+    {
+        foreach (var (key, value) in unsaved) if (value is null) Remove(key); else Set(key, value);
     }
 
     public async ValueTask LoadAsync(CancellationToken ct)
@@ -118,25 +147,25 @@ internal sealed class Store<T>(IPluginData data, string name) where T : class
 
     public async ValueTask FlushAsync(CancellationToken ct)
     {
-        foreach (var keys in changed.Keys.ToArray().Chunk(CommitSize))
+        foreach (var changes in changed.ToArray().Chunk(CommitSize))
         {
-            var written = new List<(string Key, bool Exists)>();
+            var written = new List<(KeyValuePair<string, long> Change, bool Exists)>();
             var mutations = new List<PluginDocumentMutation>();
-            foreach (string key in keys)
+            foreach (var change in changes)
             {
-                changed.TryRemove(key, out _);
-                long revision = revisions.GetValueOrDefault(key);
-                if (values.TryGetValue(key, out var value)) mutations.Add(collection.Set(key, revision, value));
-                else if (revision > 0) mutations.Add(collection.Delete(key, revision));
-                else continue;
-                written.Add((key, value is not null));
+                long revision = revisions.GetValueOrDefault(change.Key);
+                if (values.TryGetValue(change.Key, out var value)) mutations.Add(collection.Set(change.Key, revision, value));
+                else if (revision > 0) mutations.Add(collection.Delete(change.Key, revision));
+                else { changed.TryRemove(change); continue; }
+                written.Add((change, value is not null));
             }
             if (mutations.Count == 0) continue;
-            bool saved = false;
-            try { saved = await data.CommitAsync(mutations, ct); }
-            finally { if (!saved) foreach (var (key, _) in written) changed[key] = 0; }
-            foreach (var (key, exists) in written)
+            bool saved = await data.CommitAsync(mutations, ct);
+            foreach (var (change, exists) in written)
             {
+                string key = change.Key;
+                // A newer change of the same record stays in the list.
+                if (saved) changed.TryRemove(change);
                 if (saved && !exists) revisions.Remove(key);
                 else if (saved && revisions.TryGetValue(key, out long known)) revisions[key] = known + 1;
                 // A deleted key continues its old numbering, and after a conflict the current number is unknown.

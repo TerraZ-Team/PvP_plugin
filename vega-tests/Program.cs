@@ -61,6 +61,13 @@ duel.Tick(now.AddSeconds(142), 1, 1);
 Equal(duel.Tick(now.AddSeconds(262), 0.4, 0.5), Step.Finished, "time out goes to the healthier player");
 Equal((duel.Winner, duel.Forfeited), (1, false), "winner");
 Equal(duel.Forfeit(1), Step.None, "a finished duel cannot change");
+var idle = new Match(1, Seconds(5), Seconds(120), Seconds(3), () => 1);
+idle.Prepare(now);
+var time = now;
+int replays = 0;
+while (idle.Phase != Phase.Finished)
+    if (idle.Tick(time = idle.Deadline, 1, 1) == Step.RoundOver) replays++;
+Equal((replays, idle.Winner), (2, 1), "the third draw is decided by lot");
 var left = NewMatch(7);
 Equal((left.Forfeit(0), left.Winner, left.Forfeited, left.Needed), (Step.Finished, 1, true, 4), "forfeit");
 

@@ -31,7 +31,7 @@ public sealed partial class ArenasPlugin
         Register("top", "", TopCommand, [], $"top [{string.Join('|', TopKinds)}]");
         Register("tag", "", TagCommand, ["tags"], $"tag [{string.Join(' ', TagNames.Keys)}] | tag off | tag default");
         Register("lobby", "", LobbyCommand, [], "lobby");
-        Commands.Register("kit", "", KitCommandAsync, allowServer: false, syntax: "kit | kit <пак> | kit back");
+        Register("kit", "", KitCommand, [], "kit | kit <пак> | kit back");
     }
 
     /// <summary>Commands arrive on different threads, while the state belongs to the game thread.</summary>
@@ -179,6 +179,9 @@ public sealed partial class ArenasPlugin
             case "leave" when session.Duel is { } duel:
                 Advance(duel, duel.Match.Forfeit(duel.SideOf(session)));
                 return command.Reply("Ты сдался.");
+            case "leave":
+                return !pending.Any(item => item.Kind != DuelKind.Tournament && (item.First == session || item.Second == session)) ? command.Error("Ты сейчас не в дуэли.")
+                    : CancelPending(session, $"{session.Player.Name} передумал") ? command.Success("Готово.") : command.Error("Не получилось.");
         }
         int bestOf = args.Count > 1 ? BestOf(args[^1]) : 3;
         var target = Target(args.Count > 1 ? string.Join(' ', args.SkipLast(1)) : args[0]);
@@ -306,34 +309,24 @@ public sealed partial class ArenasPlugin
             : command.Error("Итогов такого сезона нет.");
     }
 
-    private async ValueTask<CommandExecutionResult> KitCommandAsync(PluginCommandContext command, CancellationToken ct)
+    private CommandExecutionResult KitCommand(PluginCommandContext command)
     {
-        Session? session = null;
-        Func<ValueTask<string>>? work = null;
-        var reply = await OnGameThreadAsync(command, context =>
+        var session = AccountCaller(command);
+        var args = command.Arguments;
+        bool admin = command.HasPermission(AdminPermission + ".kit");
+        if (args.Count == 0)
+            return command.Reply((kits.Count == 0 ? "Паков пока нет." : "Паки: " + string.Join(", ", kits.All.Select(item => item.Key).Order())) +
+                (admin ? "\nСохранить свой инвентарь как пак: /kit save <имя>. Удалить: /kit delete <имя>" : ""));
+        string action = args[0].ToLowerInvariant();
+        if (admin && args.Count == 2 && action == "delete") return kits.Remove(args[1]) ? command.Success("Пак удалён.") : command.Error("Такого пака нет.");
+        if (admin && args.Count == 2 && action == "save")
         {
-            session = AccountCaller(context);
-            var args = context.Arguments;
-            bool admin = context.HasPermission(AdminPermission + ".kit");
-            if (args.Count == 0)
-                return context.Reply((kits.Count == 0 ? "Паков пока нет." : "Паки: " + string.Join(", ", kits.All.Select(item => item.Key).Order())) +
-                    (admin ? "\nСохранить свой инвентарь как пак: /kit save <имя>. Удалить: /kit delete <имя>" : ""));
-            string action = args[0].ToLowerInvariant();
-            if (admin && args.Count == 2 && action == "delete") return kits.Remove(args[1]) ? context.Success("Пак удалён.") : context.Error("Такого пака нет.");
-            if (session.Busy) return context.Error("Инвентарь ещё меняется, попробуй через секунду.");
-            if (admin && args.Count == 2 && action == "save")
-            {
-                string name = Key(args[1]);
-                if (name is "back" or "save" or "delete") return context.Error("Это имя занято командой.");
-                work = () => SaveKitAsync(session, name, ct);
-                return default;
-            }
-            if (session.WantPvp || session.Duel is not null || session.Player.IsDead) return context.Error("Паки меняются только в лобби или в сейв-зоне.");
-            var kit = action == "back" ? null : kits[action] ?? throw new FormatException($"Пака {args[0]} нет. Список: /kit");
-            work = () => ApplyKitAsync(session, kit, ct);
-            return default;
-        }, ct);
-        return work is null ? reply : command.Reply(await work());
+            string name = Key(args[1]);
+            return name is "back" or "save" or "delete" ? command.Error("Это имя занято командой.") : command.Success(SaveKit(session, name));
+        }
+        if (session.WantPvp || session.Duel is not null || session.Player.IsDead) return command.Error("Паки меняются только в лобби или в сейв-зоне.");
+        var kit = action == "back" ? null : kits[action] ?? throw new FormatException($"Пака {args[0]} нет. Список: /kit");
+        return command.Success(ApplyKit(session, kit));
     }
 
     /// <summary>Accepts an id, a chat item tag, "." for the held item or p:id for a projectile.</summary>

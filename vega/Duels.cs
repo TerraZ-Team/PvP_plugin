@@ -5,7 +5,10 @@ namespace PvPArenas;
 
 internal enum DuelKind { Challenge, Queue, Tournament }
 
-internal sealed record DuelRequest(Session First, Session Second, int BestOf, DuelKind Kind, bool Rated, int Node = 0);
+internal sealed record DuelRequest(Session First, Session Second, int BestOf, DuelKind Kind, bool Rated, Tournament? Tournament = null, int Node = 0)
+{
+    public DateTime Since { get; } = DateTime.UtcNow;
+}
 
 internal sealed class Duel(DuelRequest request, Arena arena, Match match)
 {
@@ -24,7 +27,7 @@ internal sealed class Duel(DuelRequest request, Arena arena, Match match)
 public sealed partial class ArenasPlugin
 {
     private const float SpawnTolerance = 4 * 16;
-    private static readonly TimeSpan StuckLimit = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan StuckLimit = TimeSpan.FromSeconds(15), PendingLimit = TimeSpan.FromMinutes(5);
 
     private readonly List<Duel> duels = [];
     private readonly List<DuelRequest> pending = [];
@@ -43,7 +46,7 @@ public sealed partial class ArenasPlugin
     /// <summary>Explains why the player cannot start another duel, or returns null.</summary>
     private string? WhyBusy(Session session) =>
         session.Account == 0 ? "нужно войти в аккаунт"
-        : session.Duel is not null || pending.Any(item => item.First == session || item.Second == session) ? "уже идёт или ждёт арену другая дуэль"
+        : session.Duel is not null || pending.Any(item => item.First == session || item.Second == session) ? "уже идёт или ждёт арену другая дуэль, выйти: /d leave"
         : tournament is { Bracket: not null } running && running.IsAlive(session.Account) ? "идёт турнир"
         : null;
 
@@ -104,7 +107,8 @@ public sealed partial class ArenasPlugin
     private void MatchQueue()
     {
         queue.RemoveAll(item => !sessions.ContainsKey(item.Session.Id) || WhyBusy(item.Session) is not null);
-        while (pending.Count == 0 && FreeDuelArena() is not null &&
+        // A duel that still waits here has a player busy in a free arena, not a lack of arenas.
+        while (FreeDuelArena() is not null &&
             Rules.FindPair([.. queue.Select(item => (ProfileOf(item.Session)!.Rating, now - item.Since))]) is { } pair)
         {
             var (first, second) = (queue[pair.First].Session, queue[pair.Second].Session);
@@ -125,20 +129,31 @@ public sealed partial class ArenasPlugin
     {
         foreach (var request in pending.ToArray())
         {
-            if (!sessions.ContainsKey(request.First.Id) || !sessions.ContainsKey(request.Second.Id))
+            if (request.Kind != DuelKind.Tournament && now - request.Since > PendingLimit)
             {
-                pending.Remove(request);
-                if (request.Kind == DuelKind.Tournament) ReturnToBracket(request.Node);
-                else foreach (var session in new[] { request.First, request.Second }) session.Player.SendMessage("Дуэль отменена: соперник вышел.", MessageSeverity.Warning);
+                CancelPending(request.First, "слишком долгое ожидание");
                 continue;
             }
             if (FreeDuelArena() is not { } arena) return;
             // A duel is not a way out of a fight in a free arena.
-            if (new[] { request.First, request.Second }.Any(session => session.Player.IsDead || session.Busy ||
-                session.Arena is not null && now < session.CombatUntil)) continue;
+            if (new[] { request.First, request.Second }.Any(session => session.Player.IsDead || session.Pending.Count > 0 ||
+                request.Kind != DuelKind.Tournament && session.Arena is not null && now < session.CombatUntil)) continue;
             pending.Remove(request);
             StartDuel(request, arena);
         }
+    }
+
+    private bool CancelPending(Session session, string reason)
+    {
+        foreach (var request in pending.Where(item => item.First == session || item.Second == session).ToArray())
+        {
+            pending.Remove(request);
+            if (request.Kind == DuelKind.Tournament) { ReturnToBracket(request); continue; }
+            foreach (var side in new[] { request.First, request.Second })
+                if (sessions.ContainsKey(side.Id)) side.Player.SendMessage($"Дуэль отменена: {reason}.", MessageSeverity.Warning);
+            return true;
+        }
+        return false;
     }
 
     private void StartDuel(DuelRequest request, Arena arena)
@@ -289,6 +304,6 @@ public sealed partial class ArenasPlugin
             if (lossXp > 0) loser.Player.SendMessage($"+{lossXp} опыта.", MessageSeverity.Info);
         }
         Broadcast(text + ".");
-        if (duel.Request.Kind == DuelKind.Tournament) ReportTournament(duel.Request.Node, winner.Account);
+        if (duel.Request.Kind == DuelKind.Tournament) ReportTournament(duel.Request, winner.Account);
     }
 }

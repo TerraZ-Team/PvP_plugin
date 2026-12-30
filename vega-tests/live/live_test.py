@@ -269,11 +269,16 @@ def main():
     fast = {"countdownSeconds": 2, "pauseSeconds": 1, "portalSeconds": 2, "combatSeconds": 2, "tournamentNoShowSeconds": 3, "challengeSeconds": 5}
     (settings / "config.json").write_text(json.dumps(fast), encoding="utf-8")
 
+    with (options.work / "server.log").open("wb") as log:
+        run_server(server, log, play)
+        run_server(server, log, check_restart)
+
+
+def run_server(server, log, scenario):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     environment = {key: value for key, value in os.environ.items() if not key.startswith("VEGA_")}
-    log = (options.work / "server.log").open("wb")
     process = subprocess.Popen([server / "Vega.Server.exe", "--vega-ui=plain", "-ip", "127.0.0.1", "-port", str(port), "-noupnp"], cwd=server,
                                env=environment, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
 
@@ -289,7 +294,7 @@ def main():
 
     try:
         wait(listening, "server start", 90)
-        play(port, console)
+        scenario(port, console)
         console("off")
         process.wait(60)
         assert process.returncode == 0, f"exit code {process.returncode}"
@@ -297,7 +302,14 @@ def main():
     finally:
         if process.poll() is None:
             process.kill()
-        log.close()
+
+
+def check_restart(port, console):
+    judge = join(port, "Judge", register=False)
+    judge.command("/balance show 24", "77")
+    judge.command("/season", "Идёт сезон 2")
+    judge.command("/arena list", "d2")
+    step("после перезапуска сохранилось всё, даже сделанное за миг до остановки")
 
 
 def join(port, name, register=True):
@@ -385,7 +397,14 @@ def play(port, console):
     alice.attack(bob, 10)
     time.sleep(.5)
     assert bob.life == life, "the safe zone does not protect after the fight"
-    step("в сейв-зону нельзя сбежать из боя")
+    at(bob, x + 92)
+    wait(lambda: bob.hostile, "PvP on the arena")
+    alice.attack(bob, 10)
+    time.sleep(.2)
+    at(bob, x)
+    wait(lambda: bob.tile()[0] > x + 60, "a player escaped from the fight")
+    time.sleep(2.5)
+    step("в сейв-зону и с арены нельзя сбежать из боя")
 
     judge.command("/balance set 4 damage 50", "→ 50")
     at(bob, x + 92)
@@ -443,6 +462,7 @@ def play(port, console):
     judge.command("/arena bypass", "не действуют")
     life = bob.life
     alice.command("/lobby", "Во время боя")
+    alice.command("/logout", "недоступна")
     alice.socket.close()
     wait(lambda: any("Bob победил Alice" in text for text in judge.messages), "disconnect loses the duel")
     step("очередь, посторонние не попадают на арену, выход с сервера — поражение")
@@ -505,6 +525,7 @@ def play(port, console):
     step("новый сезон")
     for client in (judge, *everyone):
         assert client.error is None, client.error
+    judge.command("/balance set 24 damage 77", "→ 77")
 
 
 def fight(winner, loser, points):

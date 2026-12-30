@@ -4,9 +4,12 @@ internal enum Phase { Countdown, Fight, Pause, Finished }
 internal enum Step { None, Fight, RoundOver, NextRound, Finished }
 
 /// <summary>Round flow and score of one duel. Sides are 0 and 1.</summary>
-internal sealed class Match(int bestOf, TimeSpan countdown, TimeSpan round, TimeSpan pause)
+internal sealed class Match(int bestOf, TimeSpan countdown, TimeSpan round, TimeSpan pause, Func<int>? lot = null)
 {
+    /// <summary>Two inactive players must not hold an arena forever, so the third draw in a row is decided by lot.</summary>
+    private const int MaxDraws = 2;
     private readonly int[] score = [0, 0];
+    private int draws;
 
     public int BestOf => bestOf;
     public int Needed => bestOf / 2 + 1;
@@ -33,7 +36,7 @@ internal sealed class Match(int bestOf, TimeSpan countdown, TimeSpan round, Time
                 (Phase, Deadline) = (Phase.Fight, now + round);
                 return Step.Fight;
             case Phase.Fight:
-                return EndRound(life0 == life1 ? null : life0 > life1 ? 0 : 1, now);
+                return EndRound(life0 != life1 ? life0 > life1 ? 0 : 1 : draws < MaxDraws ? null : (lot ?? (() => Random.Shared.Next(2)))(), now);
             default:
                 if (RoundWinner is not null) Round++;
                 Prepare(now);
@@ -54,6 +57,7 @@ internal sealed class Match(int bestOf, TimeSpan countdown, TimeSpan round, Time
     private Step EndRound(int? winner, DateTime now)
     {
         RoundWinner = winner;
+        draws = winner is null ? draws + 1 : 0;
         if (winner is { } side && ++score[side] == Needed)
         {
             (Phase, Winner) = (Phase.Finished, side);

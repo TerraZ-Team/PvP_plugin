@@ -18,7 +18,7 @@ public sealed record Settings
     /// <summary>Names or ids of buffs given at the start of every round.</summary>
     public string[] DuelBuffs { get; init; } = [];
     /// <summary>Commands blocked during a fight, because they would move the player away.</summary>
-    public string[] BlockedInFight { get; init; } = ["tp", "home", "spawn", "warp", "tpa", "tpaccept", "back", "kit", "gear", "server", "hub"];
+    public string[] BlockedInFight { get; init; } = ["tp", "home", "spawn", "warp", "tpa", "tpaccept", "back", "kit", "gear", "server", "hub", "logout", "login"];
 
     public int KillXp { get; init; } = 20;
     public int DuelWinXp { get; init; } = 60;
