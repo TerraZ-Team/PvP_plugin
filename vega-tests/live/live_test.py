@@ -382,7 +382,7 @@ def play(port, console):
     time.sleep(.5)
     assert bob.life == life and not bob.hostile, "the safe zone does not protect"
     at(bob, x + 92)
-    wait(lambda: bob.hostile, "PvP on the arena")
+    wait(lambda: bob.hostile, "PvP on the arena; {}", details=lambda: (bob.tile(), x, bob.life, bob.dead, bob.error, bob.messages[-5:]))
     alice.send(30, bytes([alice.slot, 0]))
     time.sleep(.5)
     alice.attack(bob, 30)
@@ -398,7 +398,7 @@ def play(port, console):
     time.sleep(.5)
     assert bob.life == life, "the safe zone does not protect after the fight"
     at(bob, x + 92)
-    wait(lambda: bob.hostile, "PvP on the arena")
+    wait(lambda: bob.hostile, "PvP on the arena; {}", details=lambda: (bob.tile(), x, bob.life, bob.dead, bob.error, bob.messages[-5:]))
     alice.attack(bob, 10)
     time.sleep(.2)
     at(bob, x)
@@ -408,7 +408,7 @@ def play(port, console):
 
     judge.command("/balance set 4 damage 50", "→ 50")
     at(bob, x + 92)
-    wait(lambda: bob.hostile, "PvP on the arena")
+    wait(lambda: bob.hostile, "PvP on the arena; {}", details=lambda: (bob.tile(), x, bob.life, bob.dead, bob.error, bob.messages[-5:]))
     life = bob.life
     alice.attack(bob, 20)
     wait(lambda: bob.life == life - 10, "changed damage")
