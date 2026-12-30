@@ -116,6 +116,7 @@ class Client:
                 self.items[slot] = (item, stack, prefix)
         elif kind == 12:
             who = packet.read("B")
+            self.trace.append((round(time.monotonic() % 1000, 2), "spawn", who, self.dead))
             if who == self.slot and self.finished and self.dead:
                 self.dead, self.life = False, self.max_life
                 self.position = (self.spawn[0] * 16.0, self.spawn[1] * 16.0 - 42)
@@ -137,7 +138,7 @@ class Client:
             who = packet.read("B")
             packet.read("BBBBB")
             x, y = packet.read("ff")
-            if not self.trace or self.trace[-1][1:] != ("at", who, round(x / 16), round(y / 16)):
+            if who != self.slot and ("at", who, round(x / 16), round(y / 16)) not in (item[1:] for item in self.trace[-6:]):
                 self.trace.append((round(time.monotonic() % 1000, 2), "at", who, round(x / 16), round(y / 16)))
         elif kind == 65:
             flags, who, x, y, _ = packet.read("BhffB")
@@ -201,6 +202,7 @@ class Client:
         self.send(12, struct.pack("<BhhihhBB", self.slot, -1, -1, 0, 0, 0, 0, context))
 
     def move(self, position):
+        self.trace.append((round(time.monotonic() % 1000, 2), "move", self.slot, round(position[0] / 16), round(position[1] / 16)))
         self.position = position
         self.send_position()
 
@@ -437,7 +439,7 @@ def play(port, console):
 
     alice.attack(bob, 500)
     wait(lambda: any("Убит Bob" in text and "опыта" in text for text in alice.messages), "kill credit")
-    wait(lambda: not bob.dead and abs(bob.tile()[0] - (x + 64)) < 2, "return to the safe zone", 8)
+    wait(lambda: not bob.dead and abs(bob.tile()[0] - (x + 64)) < 2, "return to the safe zone; {}", 8, lambda: (bob.tile(), x, bob.life, bob.dead, bob.messages[-4:], bob.trace[-50:], [item for item in alice.trace if item[2] == bob.slot][-30:]))
     judge.command("/stats Alice", "арена 1:0")
     judge.command("/stats Bob", "арена 0:1")
     step("убийство: опыт, статистика, возврат в сейв-зону")
