@@ -394,7 +394,7 @@ public sealed partial class ArenasPlugin
         CommandExecutionResult ChangeBalance(string key, BalanceRule rule, string text)
         {
             if (rule == new BalanceRule()) balance.Remove(key); else balance.Set(key, rule);
-            balanceHistory.Set(DateTime.UtcNow.ToString("yyyyMMddHHmmssfffffff"), new(key, text, command.Principal.Name, LocalNow()));
+            balanceHistory.Set(DateTime.UtcNow.ToString("yyyyMMddHHmmssfffffff"), new(key, text, command.Player?.Name ?? command.Principal.Name, LocalNow()));
             foreach (string old in balanceHistory.All.Select(item => item.Key).OrderDescending().Skip(MaxHistory).ToArray()) balanceHistory.Remove(old);
             // Items with changed stats are delivered again.
             if (key.StartsWith("item:")) foreach (var session in sessions.Values) session.Issued.Remove(int.Parse(key[5..]));

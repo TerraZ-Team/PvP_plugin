@@ -48,8 +48,9 @@ public sealed partial class ArenasPlugin
         if (id == session.Account && (id == 0 || tags.ContainsKey(session.Id))) return;
         session.Account = id;
         if (account is null) { tags.TryRemove(session.Id, out _); return; }
-        var profile = ProfileOf(id) ?? new Profile { Name = account.Name };
-        Save(session, profile with { Name = account.Name });
+        // Account names are stored in lower case.
+        string name = account.Name.Equals(session.Player.Name, StringComparison.OrdinalIgnoreCase) ? session.Player.Name : account.Name;
+        Save(session, (ProfileOf(id) ?? new()) with { Name = name });
     }
 
     private void UpdateTags(Session session, Profile profile) =>
