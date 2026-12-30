@@ -248,9 +248,8 @@ def main():
         document = json.loads(path.read_text(encoding="utf-8-sig"))
         path.write_text(json.dumps(document | values), encoding="utf-8")
 
-    config("database", provider="sqlite", connectionString="Data Source=data/live.db")
+    config("database", provider="sqlite", sqlitePath="data/live.db")
     config("primary-character-persistence", enabled=True, requireLogin=True, requireCharacterReady=True)
-    config("authentication", allowRegisterAnyUsername=True)
     config("modules", enabled=True)
     settings = server / "config/plugins/PvPArenas"
     settings.mkdir(parents=True, exist_ok=True)
@@ -292,7 +291,7 @@ def join(port, name, register=True):
     client = Client(port, name)
     wait(lambda: client.finished or client.error, f"{name}: join", 40)
     assert not client.error, client.error
-    client.say(f"/{'register' if register else 'login'} Test12345{' Test12345' if register else ''}")
+    client.say(f"/{'register' if register else 'login'} Test12345")
     time.sleep(2)
     return client
 
