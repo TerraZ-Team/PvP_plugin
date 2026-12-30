@@ -54,7 +54,7 @@ class Reader:
 
 
 class Client:
-    """A player that stands still, accepts teleports and trusts the server about health."""
+    """A player that hangs in the air, accepts teleports and trusts the server about health."""
 
     def __init__(self, port, name):
         self.name, self.slot, self.life, self.max_life = name, None, 100, 100
@@ -108,7 +108,7 @@ class Client:
         elif kind == 49:
             self.send_spawn(1)
             self.finished = True
-            self.move(self.position)
+            threading.Thread(target=self.hold, daemon=True).start()
         elif kind == 5:
             who, slot, stack, prefix, item = packet.read("BhhBh")
             if who == self.slot:
@@ -194,6 +194,16 @@ class Client:
     def move(self, position, selected=0):
         self.position = position
         self.send(13, struct.pack("<BBBBBBff", self.slot, 0, 16, 0, 0, selected, *position))
+
+    def hold(self):
+        # The server applies gravity between the updates.
+        try:
+            while True:
+                if not self.dead:
+                    self.move(self.position)
+                time.sleep(.05)
+        except OSError:
+            pass
 
     def say(self, text):
         self.send(82, struct.pack("<H", 1) + string("Say") + string(text))
@@ -346,7 +356,7 @@ def play(port, console):
     assert abs(alice.tile()[0] - x) < 2, "left the portal, but was moved"
     at(alice, x + 13)
     at(bob, x + 13)
-    wait(lambda: abs(alice.tile()[0] - (x + 64)) < 2 and abs(bob.tile()[0] - (x + 64)) < 2, "portal")
+    wait(lambda: abs(alice.tile()[0] - (x + 64)) < 2 and abs(bob.tile()[0] - (x + 64)) < 2, "portal; {}", details=lambda: (alice.tile(), bob.tile(), alice.floating, alice.messages[-3:]))
     assert "2" in alice.floating and "1" in alice.floating, alice.floating
     step("портал: отсчёт, отмена и телепорт")
 
