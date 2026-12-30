@@ -1,0 +1,15 @@
+<Project>
+  <PropertyGroup>
+    <CopySdkReferences Condition="'$(CopySdkReferences)' == ''">false</CopySdkReferences>
+    <VegaSdkDir Condition="'$(VegaSdkDir)' == '' and '$(VegaVersion)' == ''">$(MSBuildThisFileDirectory)../../Vega/src/Vega.Runtime/bin/Release/net11.0/libs</VegaSdkDir>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(VegaSdkDir)' != ''">
+    <Reference Include="$(VegaSdkDir)/Vega.Contracts.dll;$(VegaSdkDir)/Vega.PluginSdk.dll" Private="$(CopySdkReferences)" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(VegaSdkDir)' == ''">
+    <PackageReference Include="VegaKernel.Vega" Version="[$(VegaVersion)]" />
+  </ItemGroup>
+  <Target Name="CheckVegaSdk" BeforeTargets="ResolveReferences" Condition="'$(VegaSdkDir)' != '' and !Exists('$(VegaSdkDir)/Vega.PluginSdk.dll')">
+    <Error Text="Build Vega in Release or provide -p:VegaSdkDir pointing to the server libs directory." />
+  </Target>
+</Project>
