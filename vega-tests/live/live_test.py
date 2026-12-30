@@ -62,6 +62,7 @@ class Client:
         self.position, self.spawn = (0.0, 0.0), (0, 0)
         self.messages, self.floating, self.status = [], [], ""
         self.items, self.world_items, self.tweaked, self.others = {}, {}, [], {}
+        self.trace = []
         self.error, self.lock = None, threading.Lock()
         self.socket = socket.create_connection(("127.0.0.1", port), 10)
         self.socket.settimeout(None)
@@ -129,10 +130,18 @@ class Client:
                 self.others[who] = life
         elif kind == 30:
             who, hostile = packet.read("BB")
+            self.trace.append((round(time.monotonic() % 1000, 2), "pvp", who, hostile))
             if who == self.slot:
                 self.hostile = bool(hostile)
+        elif kind == 13:
+            who = packet.read("B")
+            packet.read("BBBBB")
+            x, y = packet.read("ff")
+            if not self.trace or self.trace[-1][1:] != ("at", who, round(x / 16), round(y / 16)):
+                self.trace.append((round(time.monotonic() % 1000, 2), "at", who, round(x / 16), round(y / 16)))
         elif kind == 65:
             flags, who, x, y, _ = packet.read("BhffB")
+            self.trace.append((round(time.monotonic() % 1000, 2), "teleport", who, round(x / 16), round(y / 16)))
             if flags & 3 == 0 and who == self.slot:
                 self.position = (x, y)
                 self.send(65, struct.pack("<BhffB", 3, who, x, y, 0))
@@ -382,7 +391,7 @@ def play(port, console):
     time.sleep(.5)
     assert bob.life == life and not bob.hostile, "the safe zone does not protect"
     at(bob, x + 92)
-    wait(lambda: bob.hostile, "PvP on the arena; {}", details=lambda: (bob.tile(), x, bob.life, bob.dead, bob.error, bob.messages[-5:]))
+    wait(lambda: bob.hostile, "PvP on the arena; {}", details=lambda: (bob.tile(), x, bob.life, bob.dead, bob.error, bob.slot, bob.trace[-30:], alice.trace[-40:]))
     alice.send(30, bytes([alice.slot, 0]))
     time.sleep(.5)
     alice.attack(bob, 30)
@@ -398,7 +407,7 @@ def play(port, console):
     time.sleep(.5)
     assert bob.life == life, "the safe zone does not protect after the fight"
     at(bob, x + 92)
-    wait(lambda: bob.hostile, "PvP on the arena; {}", details=lambda: (bob.tile(), x, bob.life, bob.dead, bob.error, bob.messages[-5:]))
+    wait(lambda: bob.hostile, "PvP on the arena; {}", details=lambda: (bob.tile(), x, bob.life, bob.dead, bob.error, bob.slot, bob.trace[-30:], alice.trace[-40:]))
     alice.attack(bob, 10)
     time.sleep(.2)
     at(bob, x)
@@ -408,7 +417,7 @@ def play(port, console):
 
     judge.command("/balance set 4 damage 50", "→ 50")
     at(bob, x + 92)
-    wait(lambda: bob.hostile, "PvP on the arena; {}", details=lambda: (bob.tile(), x, bob.life, bob.dead, bob.error, bob.messages[-5:]))
+    wait(lambda: bob.hostile, "PvP on the arena; {}", details=lambda: (bob.tile(), x, bob.life, bob.dead, bob.error, bob.slot, bob.trace[-30:], alice.trace[-40:]))
     life = bob.life
     alice.attack(bob, 20)
     wait(lambda: bob.life == life - 10, "changed damage")
