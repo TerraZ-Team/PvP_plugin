@@ -465,7 +465,8 @@ def play(port, console):
     alice.command("/kit back", "возвращён")
     wait(lambda: alice.items[3][0] == 24, "own items")
     judge.command("/balance set 24 usetime 5", "→ 5")
-    wait(lambda: alice.tweaked and any(item[0] == 24 for item in alice.items.values()), "changed item is delivered")
+    wait(lambda: alice.tweaked and any(item[0] == 24 for item in alice.items.values()), "changed item is delivered; {}",
+         details=lambda: (alice.tweaked, alice.world_items, {slot: item for slot, item in alice.items.items() if item[0]}, alice.messages[-4:]))
     time.sleep(3)
     amount = len(alice.tweaked)
     time.sleep(12)

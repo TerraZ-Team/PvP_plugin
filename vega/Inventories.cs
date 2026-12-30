@@ -82,8 +82,14 @@ public sealed partial class ArenasPlugin
     private async Task DeliverAsync(Session session, OwedItem item)
     {
         string? recipe = balance[BalanceMath.ItemKey(item.Type)] is { HasItemStats: true } rule ? Recipe(item, rule) : null;
-        var result = recipe is null ? await session.Player.GiveAsync(item.Type.ToString(), 1, item.Prefix) : await session.Player.GiveCustomAsync(recipe);
-        if (result.IsSuccess) return;
+        if (recipe is not null)
+        {
+            var changed = await session.Player.GiveCustomAsync(recipe);
+            if (changed.IsSuccess) return;
+            // For example, a sword without projectiles has no shoot speed. The player must still get the item back.
+            Log.Warn($"Stats of item {item.Type} were not applied: {changed.ErrorCode ?? changed.Status.ToString()}.");
+        }
+        if ((await session.Player.GiveAsync(item.Type.ToString(), 1, item.Prefix)).IsSuccess) return;
         Tasks.Post(() =>
         {
             // After a disconnect the item is already saved from Pending. Otherwise the next inventory check tries again.
