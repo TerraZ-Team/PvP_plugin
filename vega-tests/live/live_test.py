@@ -191,16 +191,19 @@ class Client:
     def send_spawn(self, context):
         self.send(12, struct.pack("<BhhihhBB", self.slot, -1, -1, 0, 0, 0, 0, context))
 
-    def move(self, position, selected=0):
+    def move(self, position):
         self.position = position
-        self.send(13, struct.pack("<BBBBBBff", self.slot, 0, 16, 0, 0, selected, *position))
+        self.send_position()
+
+    def send_position(self):
+        self.send(13, struct.pack("<BBBBBBff", self.slot, 0, 16, 0, 0, 0, *self.position))
 
     def hold(self):
         # The server applies gravity between the updates.
         try:
             while True:
                 if not self.dead:
-                    self.move(self.position)
+                    self.send_position()
                 time.sleep(.05)
         except OSError:
             pass
@@ -426,7 +429,7 @@ def play(port, console):
     wait(lambda: any("Alice победил Bob 2:0" in text and "+32" in text and "-32" in text for text in judge.messages), "duel result")
     judge.command("/stats Alice", "Рейтинг 1032")
     wait(lambda: abs(alice.tile()[0] - x) < 2 and abs(bob.tile()[0] - x) < 2, "return to the lobby; {}", details=lambda: [(c.tile(), c.dead, c.hostile, c.messages[-3:]) for c in (alice, bob)])
-    assert not alice.hostile and not bob.hostile
+    wait(lambda: not alice.hostile and not bob.hostile, "PvP after a duel")
     step("дуэль по вызову bo3: раунды, счёт, рейтинг, лобби")
 
     alice.command("/queue", "в очереди")
