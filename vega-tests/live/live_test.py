@@ -425,7 +425,7 @@ def play(port, console):
     fight(alice, bob, 2)
     wait(lambda: any("Alice победил Bob 2:0" in text and "+32" in text and "-32" in text for text in judge.messages), "duel result")
     judge.command("/stats Alice", "Рейтинг 1032")
-    wait(lambda: abs(alice.tile()[0] - x) < 2 and abs(bob.tile()[0] - x) < 2, "return to the lobby")
+    wait(lambda: abs(alice.tile()[0] - x) < 2 and abs(bob.tile()[0] - x) < 2, "return to the lobby; {}", details=lambda: [(c.tile(), c.dead, c.hostile, c.messages[-3:]) for c in (alice, bob)])
     assert not alice.hostile and not bob.hostile
     step("дуэль по вызову bo3: раунды, счёт, рейтинг, лобби")
 
