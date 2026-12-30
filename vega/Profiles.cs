@@ -5,7 +5,6 @@ namespace PvPArenas;
 
 public sealed partial class ArenasPlugin
 {
-    private const int MaxTagLength = 64;
     private static readonly string[] RankColors = ["C87941", "C8D2DC", "FFD24A", "8FE3E8", "E0486A", "6FD15A", "7CF7FF"];
 
     internal static readonly Dictionary<string, string> TagNames = new(StringComparer.OrdinalIgnoreCase)
@@ -54,7 +53,7 @@ public sealed partial class ArenasPlugin
     }
 
     private void UpdateTags(Session session, Profile profile) =>
-        tags[session.Id] = FormatTags((profile.Tags ?? DefaultTags).Select(tag => Tag(tag, profile)));
+        tags[session.Id] = ChatTags.Format((profile.Tags ?? DefaultTags).Select(tag => Tag(tag, profile)));
 
     private (string Text, string Color) Tag(string name, Profile profile)
     {
@@ -71,24 +70,12 @@ public sealed partial class ArenasPlugin
         };
     }
 
-    /// <summary>Vega limits a prefix to 64 characters, so colors are dropped before any of the chosen tags.</summary>
-    internal static string FormatTags(IEnumerable<(string Text, string Color)> tags)
-    {
-        var shown = tags.Where(tag => tag.Text.Length > 0).ToList();
-        for (int colored = shown.Count; colored >= 0; colored--)
-        {
-            string text = string.Concat(shown.Select((tag, i) => i < colored ? $"[c/{tag.Color}:{tag.Text}] " : $"({tag.Text}) "));
-            if (text.Length <= MaxTagLength) return text;
-        }
-        return FormatTags(shown.Take(shown.Count - 1));
-    }
-
     private ChatPresentationDecision PresentChat(ChatPresentationContext chat)
     {
         if (chat.Sender.SessionId is not { } id || !tags.TryGetValue(id.Value, out string? own) || own.Length == 0) return default;
         // Keep the group prefix, for example of an administrator, whenever both fit.
         string prefix = chat.Presentation.Prefix + own;
-        return new(30, Prefix: prefix.Length <= MaxTagLength ? prefix : own);
+        return new(30, Prefix: prefix.Length <= ChatTags.MaxLength ? prefix : own);
     }
 
     private string Describe(Profile profile) =>

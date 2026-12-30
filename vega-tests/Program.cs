@@ -106,8 +106,8 @@ Equal(Hit(9, attacker: [5]).Item3, "item:5", "banned equipment");
 Equal(Hit(9, victim: [5]).Item3, null, "banned equipment of the victim");
 
 // Tags.
-Equal(ArenasPlugin.FormatTags([("Медь", "C87941"), ("", ""), ("5", "C87941")]), "[c/C87941:Медь] [c/C87941:5] ", "colored tags");
-string all = ArenasPlugin.FormatTags([("Адамантит", "E0486A"), ("210", "E0486A"), ("Гладиатор", "FFB347"), ("Король турниров", "B98CFF"), ("12x winner", "FF5C8A")]);
+Equal(ChatTags.Format([("Медь", "C87941"), ("", ""), ("5", "C87941")]), "[c/C87941:Медь] [c/C87941:5] ", "colored tags");
+string all = ChatTags.Format([("Адамантит", "E0486A"), ("210", "E0486A"), ("Гладиатор", "FFB347"), ("Король турниров", "B98CFF"), ("12x winner", "FF5C8A")]);
 Check(all.Length <= 64 && all.Contains("Король турниров") && all.Contains("12x winner"), "every chosen tag is kept: " + all);
 
 // Settings.
