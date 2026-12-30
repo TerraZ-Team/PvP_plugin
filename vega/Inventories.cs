@@ -11,6 +11,8 @@ public sealed partial class ArenasPlugin
 {
     private const int FirstCoin = 50, FirstAmmo = 54, Cursor = 58, WornSlots = 10;
     private static readonly TimeSpan PickupTime = TimeSpan.FromSeconds(10);
+    /// <summary>Changed items are delivered one by one, so large stacks of the same type keep the ordinary stats.</summary>
+    private const int MaxDelivered = 10;
 
     // Backpack, ammunition and equipment. Coins, the cursor, private banks and other loadouts are never touched.
     private static readonly int[] KitSlots = [.. Enumerable.Range(0, CharacterInventorySlots.Piggy).Where(slot => slot is < FirstCoin or >= FirstAmmo and not Cursor)];
@@ -36,19 +38,19 @@ public sealed partial class ArenasPlugin
         {
             Save(session, profile with { Owed = [] });
             foreach (var group in profile.Owed.GroupBy(item => item.Type))
-                session.Issued[group.Key] = bag.Items.Count(item => item.ItemType == group.Key && item.Slot < FirstCoin) + group.Count();
+                session.Issued[group.Key] = bag.Items.Where(item => item.ItemType == group.Key && item.Slot < FirstCoin).Sum(item => item.Stack) + group.Count();
             Deliver(session, profile.Owed);
             return;
         }
-        var changed = bag.Items.Where(item => item.Slot < FirstCoin && item.Stack == 1 && balance[BalanceMath.ItemKey(item.ItemType)] is { HasItemStats: true })
-            .GroupBy(item => item.ItemType).ToDictionary(group => group.Key, group => group.ToArray());
+        var changed = bag.Items.Where(item => item.Slot < FirstCoin && balance[BalanceMath.ItemKey(item.ItemType)] is { HasItemStats: true })
+            .GroupBy(item => item.ItemType).Where(group => group.Sum(item => item.Stack) <= MaxDelivered).ToDictionary(group => group.Key, group => group.ToArray());
         if (session.Pending.Count > 0 && now - session.IssuedAt < PickupTime &&
-            session.Pending.Any(item => (changed.GetValueOrDefault(item.Type)?.Length ?? 0) < session.Issued.GetValueOrDefault(item.Type))) return;
+            session.Pending.Any(item => (changed.GetValueOrDefault(item.Type)?.Sum(owned => owned.Stack) ?? 0) < session.Issued.GetValueOrDefault(item.Type))) return;
         session.Pending.Clear();
 
         // More items of a type than were delivered means that an ordinary one has appeared.
-        var fresh = changed.Where(item => item.Value.Length > session.Issued.GetValueOrDefault(item.Key)).SelectMany(item => item.Value).ToArray();
-        foreach (var (type, items) in changed) session.Issued[type] = items.Length;
+        var fresh = changed.Where(item => item.Value.Sum(owned => owned.Stack) > session.Issued.GetValueOrDefault(item.Key)).SelectMany(item => item.Value).ToArray();
+        foreach (var (type, items) in changed) session.Issued[type] = items.Sum(item => item.Stack);
         foreach (int type in session.Issued.Keys.Where(type => !changed.ContainsKey(type)).ToArray()) session.Issued.Remove(type);
         if (fresh.Length > 0) Reissue(session, bag, fresh);
     }
@@ -63,7 +65,7 @@ public sealed partial class ArenasPlugin
         }, removed =>
         {
             session.Busy = false;
-            if (removed) Deliver(session, [.. items.Select(item => new OwedItem(item.ItemType, item.Prefix))]);
+            if (removed) Deliver(session, [.. items.SelectMany(item => Enumerable.Repeat(new OwedItem(item.ItemType, item.Prefix), item.Stack))]);
             else foreach (var item in items) session.Issued.Remove(item.ItemType);
         }, "reissue"))
         {
