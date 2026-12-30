@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using Vega.Contracts.Items;
 using Vega.Contracts.Messaging;
 using Vega.Contracts.Players;
+using Vega.PluginSdk;
 
 namespace PvPArenas;
 
