@@ -30,7 +30,7 @@ internal sealed class Session(Guid id)
     public DateTime PortalAt;
     public int Counted;
 
-    public DateTime CombatUntil, LastHitAt, RespawnAt;
+    public DateTime CombatUntil, LastHitAt, DiedAt, RespawnAt;
     public Guid LastAttacker;
     /// <summary>Destination after the respawn or the end of a duel.</summary>
     public PlayerPosition? ReturnTo;
@@ -232,6 +232,8 @@ public sealed partial class ArenasPlugin : VegaPlugin
             }
             return;
         }
+        // The player's state is refreshed after the death event, so a tick in between still sees a living player.
+        if (now < session.DiedAt.AddMilliseconds(500)) return;
         session.RespawnAt = default;
         if (session.ReturnTo is { } destination)
         {
@@ -367,7 +369,7 @@ public sealed partial class ArenasPlugin : VegaPlugin
     private void OnDeath(PlayerDeathObservedEvent death)
     {
         if (!ready || !sessions.TryGetValue(death.After.SessionId.Value, out var session)) return;
-        now = DateTime.UtcNow;
+        now = session.DiedAt = DateTime.UtcNow;
         if (session.Duel is { } duel)
         {
             session.RespawnAt = now.AddSeconds(1);
